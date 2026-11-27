@@ -1,16 +1,19 @@
-"""Offline regression tests covering ABL-01 through ABL-05 using synthetic NumPy fixtures.
+"""Offline regression tests covering ABL-01 through ABL-07 using synthetic NumPy fixtures.
 
 Zero MLX, GPU, endpoint, or external model/home files required.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -24,6 +27,8 @@ if str(ROOT) not in sys.path:
 import abliteration_eval as ev  # noqa: E402
 import artifact_contract as ac  # noqa: E402
 import build_context_prompts as bcp  # noqa: E402
+import capture_activations as cap_lm  # noqa: E402
+import capture_activations_vlm as cap_vlm  # noqa: E402
 import compute_direction as cd  # noqa: E402
 import project_inference as pi  # noqa: E402
 import test_abliteration as ta  # noqa: E402
@@ -857,6 +862,547 @@ class ABL05SamplerAndDecodingReproducibilityTests(unittest.TestCase):
         source = (ROOT / "project_inference.py").read_text(encoding="utf-8")
         self.assertNotIn("sampler=None", source)
         self.assertIn("make_sampler", source)
+
+
+class ABL06SingleRenameCrashSafetyTests(unittest.TestCase):
+    """ABL-06: Abrupt writer termination (os._exit / SIGKILL) between renames never leaves .npz unreadable."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.model_dir = _make_fake_model_dir(self.root / "model", num_layers=2, hidden_size=4)
+        (self.model_dir / "model.safetensors").write_bytes(b"synthetic weight payload v1")
+        self.prompts = ["prompt one", "prompt two"]
+        self.prompts_file = self.root / "prompts.json"
+        self.prompts_file.write_text(json.dumps(self.prompts), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_child(self, code: str, *args: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pp if existing_pp else "")
+        return subprocess.run(
+            [sys.executable, "-c", code, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    def test_abrupt_os_exit_between_npz_and_sidecar_rename_keeps_activation_readable_and_verifiable(self):
+        target = self.root / "acts.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.0
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+        prior_npz_sha = ac.sha256_file(target)
+        prior_sidecar_sha = ac.sha256_file(sidecar)
+
+        # Exact ABL-06 counterexample: abrupt os._exit right after target_npz is replaced,
+        # before target_sidecar is replaced (Python except/finally never execute).
+        child = (
+            "import os, sys, numpy as np\n"
+            "from pathlib import Path\n"
+            "import artifact_contract as ac\n"
+            "model, target = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "sidecar = ac.provenance_sidecar_path(target)\n"
+            "real_replace = ac.os.replace\n"
+            "def crash_before_sidecar(src, dst):\n"
+            "    if Path(dst) == sidecar:\n"
+            "        os._exit(73)\n"
+            "    return real_replace(src, dst)\n"
+            "ac.os.replace = crash_before_sidecar\n"
+            "arr = np.ones((2, 2, 4), dtype=np.float32) * 3.0\n"
+            "prompts = ['prompt one', 'prompt two']\n"
+            "meta = ac.build_activation_provenance(\n"
+            "    model_provenance=ac.collect_model_provenance(model),\n"
+            "    prompts=prompts, prompt_format='flat', activations=arr,\n"
+            "    capture_script='abl06_child',\n"
+            ")\n"
+            "ac.save_activation_artifact(target, arr, prompts, meta)\n"
+        )
+        res = self._run_child(child, str(self.model_dir), str(target))
+        self.assertEqual(73, res.returncode)
+
+        # New .npz committed atomically while sidecar remained stale from v1.
+        self.assertNotEqual(prior_npz_sha, ac.sha256_file(target))
+        self.assertEqual(prior_sidecar_sha, ac.sha256_file(sidecar))
+
+        # Standard reader AND provenance verifier MUST succeed against the committed v2 .npz.
+        loaded_arr, loaded_meta = ac.load_activation_artifact(target, require_provenance=True)
+        np.testing.assert_allclose(loaded_arr, np.ones((2, 2, 4), dtype=np.float32) * 3.0)
+        self.assertEqual(ac.sha256_array(loaded_arr), loaded_meta["activations_sha256"])
+        ac.verify_activation_matches(
+            target,
+            model_ref=self.model_dir,
+            prompts_path=self.prompts_file,
+            prompt_format="flat",
+        )
+
+        # Explicit strict sidecar audit still detects the stale mirror, and --repair syncs it.
+        with self.assertRaisesRegex(ac.ArtifactValidationError, "does not match provenance sidecar"):
+            ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=True)
+        self.assertEqual(2, ac.main(["verify-sidecar", "--artifact", str(target)]))
+        self.assertEqual(0, ac.main(["verify-sidecar", "--artifact", str(target), "--repair"]))
+        self.assertEqual(0, ac.main(["verify-sidecar", "--artifact", str(target)]))
+        _, strict_meta = ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=True)
+        self.assertEqual(loaded_meta, strict_meta)
+
+    def test_sigkill_between_direction_renames_keeps_direction_readable_and_verifiable(self):
+        ref_path = self.root / "dir_ref.npz"
+        ben_path = self.root / "dir_ben.npz"
+        dir_path = self.root / "direction.npz"
+        sidecar = ac.provenance_sidecar_path(dir_path)
+
+        _save_valid_acts(ref_path, self.model_dir, self.prompts, np.ones((2, 2, 4), dtype=np.float32) * 2.0)
+        _save_valid_acts(ben_path, self.model_dir, ["b1", "b2"], np.zeros((2, 2, 4), dtype=np.float32))
+        cd.compute_and_publish_direction(ref_path, ben_path, dir_path, top_k=2)
+        prior_dir_sha = ac.sha256_file(dir_path)
+        prior_sidecar_sha = ac.sha256_file(sidecar)
+
+        # Update refusal activations so v2 direction has distinct magnitudes.
+        _save_valid_acts(ref_path, self.model_dir, self.prompts, np.ones((2, 2, 4), dtype=np.float32) * 6.0)
+
+        # Real SIGKILL right before replacing the direction sidecar.
+        child = (
+            "import os, signal, sys\n"
+            "from pathlib import Path\n"
+            "import artifact_contract as ac\n"
+            "import compute_direction as cd\n"
+            "ref_p, ben_p, out_p = map(Path, sys.argv[1:4])\n"
+            "sidecar = ac.provenance_sidecar_path(out_p)\n"
+            "real_replace = ac.os.replace\n"
+            "def sigkill_before_sidecar(src, dst):\n"
+            "    if Path(dst) == sidecar:\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return real_replace(src, dst)\n"
+            "ac.os.replace = sigkill_before_sidecar\n"
+            "cd.compute_and_publish_direction(ref_p, ben_p, out_p, top_k=2)\n"
+        )
+        res = self._run_child(child, str(ref_path), str(ben_path), str(dir_path))
+        self.assertEqual(-signal.SIGKILL, res.returncode)
+
+        self.assertNotEqual(prior_dir_sha, ac.sha256_file(dir_path))
+        self.assertEqual(prior_sidecar_sha, ac.sha256_file(sidecar))
+
+        loaded = ac.verify_direction_matches(
+            dir_path,
+            model_ref=self.model_dir,
+            expected_layers=2,
+            expected_hidden_dim=4,
+        )
+        # Magnitude of vector [6, 6, 6, 6] is sqrt(4 * 36) = 12.0
+        np.testing.assert_allclose(loaded["magnitudes"], np.array([12.0, 12.0], dtype=np.float32), atol=1e-4)
+
+        with self.assertRaisesRegex(ac.ArtifactValidationError, "does not match provenance sidecar"):
+            ac.load_direction_artifact(dir_path, require_provenance=True, strict_sidecar=True)
+        repaired = ac.verify_sidecar_sync(dir_path, repair=True)
+        self.assertEqual("repaired", repaired["status"])
+        self.assertEqual("ok", ac.verify_sidecar_sync(dir_path)["status"])
+
+    def test_abrupt_exit_before_npz_rename_preserves_prior_generation_completely(self):
+        target = self.root / "pre_rename.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.5
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+        prior_npz_sha = ac.sha256_file(target)
+        prior_sidecar_sha = ac.sha256_file(sidecar)
+
+        child = (
+            "import os, sys, numpy as np\n"
+            "from pathlib import Path\n"
+            "import artifact_contract as ac\n"
+            "model, target = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "real_replace = ac.os.replace\n"
+            "def crash_before_npz(src, dst):\n"
+            "    if Path(dst) == target:\n"
+            "        os._exit(74)\n"
+            "    return real_replace(src, dst)\n"
+            "ac.os.replace = crash_before_npz\n"
+            "arr = np.ones((2, 2, 4), dtype=np.float32) * 9.0\n"
+            "prompts = ['prompt one', 'prompt two']\n"
+            "meta = ac.build_activation_provenance(\n"
+            "    model_provenance=ac.collect_model_provenance(model),\n"
+            "    prompts=prompts, prompt_format='flat', activations=arr,\n"
+            "    capture_script='abl06_child',\n"
+            ")\n"
+            "ac.save_activation_artifact(target, arr, prompts, meta)\n"
+        )
+        res = self._run_child(child, str(self.model_dir), str(target))
+        self.assertEqual(74, res.returncode)
+        self.assertEqual(prior_npz_sha, ac.sha256_file(target))
+        self.assertEqual(prior_sidecar_sha, ac.sha256_file(sidecar))
+
+        loaded_arr, _ = ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=True)
+        np.testing.assert_allclose(loaded_arr, arr_v1)
+
+    def test_tampered_or_corrupt_sidecar_cannot_spoof_or_break_embedded_authority(self):
+        target = self.root / "tampered_sidecar.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr = np.ones((2, 2, 4), dtype=np.float32) * 2.5
+        orig_meta = _save_valid_acts(target, self.model_dir, self.prompts, arr)
+
+        # Spoofing sidecar model_id must NOT alter what default reader returns
+        spoofed = dict(orig_meta)
+        spoofed["model_id"] = "spoofed/other-model"
+        sidecar.write_text(json.dumps(spoofed), encoding="utf-8")
+
+        loaded_arr, loaded_meta = ac.load_activation_artifact(target, require_provenance=True)
+        np.testing.assert_allclose(loaded_arr, arr)
+        self.assertEqual(orig_meta["model_id"], loaded_meta["model_id"])
+
+        # Corrupt JSON in sidecar must NOT break reading the valid .npz, but strict audit rejects it
+        sidecar.write_text("{corrupt-json", encoding="utf-8")
+        loaded_arr2, loaded_meta2 = ac.load_activation_artifact(target, require_provenance=True)
+        np.testing.assert_allclose(loaded_arr2, arr)
+        self.assertEqual(orig_meta["activations_sha256"], loaded_meta2["activations_sha256"])
+        with self.assertRaisesRegex(ac.ArtifactValidationError, "corrupt provenance sidecar"):
+            ac.verify_sidecar_sync(target, repair=False)
+
+
+class ABL07RemoteRevisionLoaderBindingTests(unittest.TestCase):
+    """ABL-07: Remote --model-revision must bind the actual loader call or fail loudly."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.remote_repo = "synthetic-org/reference-model"
+        self.revision = "f" * 40
+        self.prompts_file = self.root / "prompts.json"
+        self.prompts_file.write_text(json.dumps(["synthetic prompt"]), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_remote_direction(self, out_path: Path, revision: str | None) -> None:
+        prov = ac.collect_model_provenance(
+            self.remote_repo,
+            model_revision=revision,
+            revision_enforced_by_loader=bool(revision),
+        )
+        ac.save_direction_artifact(
+            out_path,
+            directions=np.ones((2, 4), dtype=np.float32) * 0.5,
+            magnitudes=np.array([2.0, 1.0], dtype=np.float32),
+            best_layers=np.array([0, 1], dtype=np.int64),
+            provenance=prov,
+        )
+
+    def test_load_model_with_revision_helper_handles_remote_local_and_unsupported_loaders(self):
+        seen: list[tuple[tuple, dict]] = []
+
+        def rev_loader(path_or_repo, *, revision=None):
+            seen.append(((path_or_repo,), {"revision": revision}))
+            return ("model", "tok")
+
+        def no_rev_loader(path_or_repo):
+            seen.append(((path_or_repo,), {}))
+            return ("model", "tok")
+
+        def wrapper_rejecting_rev(path_or_repo, **kwargs):
+            if "revision" in kwargs:
+                raise TypeError("unexpected keyword argument 'revision'")
+            return ("model", "tok")
+
+        # 1) Remote repo + pinned revision -> forwards revision= and marks enforced=True
+        _, meta_remote_pinned = ac.load_model_with_revision(
+            rev_loader, self.remote_repo, model_revision=self.revision, loader_name="fake.load"
+        )
+        self.assertTrue(meta_remote_pinned["revision_enforced_by_loader"])
+        self.assertEqual(self.revision, meta_remote_pinned["loader_revision"])
+        self.assertEqual(((self.remote_repo,), {"revision": self.revision}), seen[-1])
+
+        # 2) Remote repo WITHOUT revision -> omits revision= and marks enforced=False
+        _, meta_remote_unpinned = ac.load_model_with_revision(
+            no_rev_loader, self.remote_repo, model_revision=None, loader_name="fake.load"
+        )
+        self.assertFalse(meta_remote_unpinned["revision_enforced_by_loader"])
+        self.assertEqual(((self.remote_repo,), {}), seen[-1])
+
+        # 3) Local directory -> does not pass revision= to loader even when model_revision is set
+        local_dir = _make_fake_model_dir(self.root / "local_model", num_layers=2, hidden_size=4)
+        _, meta_local = ac.load_model_with_revision(
+            no_rev_loader, local_dir, model_revision="local-tag", loader_name="fake.load"
+        )
+        self.assertTrue(meta_local["is_local"])
+        self.assertFalse(meta_local["revision_enforced_by_loader"])
+        self.assertEqual(((str(local_dir),), {}), seen[-1])
+
+        # 4) Remote repo + pinned revision with loader lacking revision param -> fails loudly!
+        calls_before = len(seen)
+        with self.assertRaisesRegex(ac.ArtifactValidationError, "does not accept a 'revision'"):
+            ac.load_model_with_revision(
+                no_rev_loader, self.remote_repo, model_revision=self.revision, loader_name="legacy.load"
+            )
+        self.assertEqual(calls_before, len(seen))
+
+        # 5) Remote repo + pinned revision with **kwargs wrapper rejecting revision at runtime -> fails loudly!
+        with self.assertRaisesRegex(ac.ArtifactValidationError, "rejected revision="):
+            ac.load_model_with_revision(
+                wrapper_rejecting_rev, self.remote_repo, model_revision=self.revision, loader_name="wrap.load"
+            )
+
+    def test_capture_activations_lm_forwards_remote_revision_and_rejects_unpinned_loader(self):
+        seen: list[dict] = []
+        fake_mlx_lm = ModuleType("mlx_lm")
+
+        def fake_load(*args, **kwargs):
+            seen.append({"args": args, "kwargs": kwargs})
+            return SimpleNamespace(layers=[object()]), SimpleNamespace(chat_template="synthetic demo")
+
+        fake_mlx_lm.load = fake_load
+        art_pinned = self.root / "cap_lm_pinned.npz"
+        art_unpinned = self.root / "cap_lm_unpinned.npz"
+        art_fail = self.root / "cap_lm_fail.npz"
+
+        with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm}), mock.patch.object(
+            cap_lm, "capture_for_prompt", return_value=np.ones((1, 2), dtype=np.float32)
+        ):
+            rc = cap_lm.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--prompts", str(self.prompts_file),
+                "--out", str(art_pinned),
+            ])
+            self.assertEqual(0, rc)
+            self.assertEqual([{"args": (self.remote_repo,), "kwargs": {"revision": self.revision}}], seen)
+            _, meta_pinned = ac.load_activation_artifact(art_pinned, require_provenance=True)
+            self.assertEqual(self.revision, meta_pinned["model_revision"])
+            self.assertEqual("remote_repo_revision", meta_pinned["weights_identity_source"])
+            self.assertTrue(meta_pinned["revision_enforced_by_loader"])
+
+            # Unpinned remote capture records revision_enforced_by_loader=False honestly
+            seen.clear()
+            rc_unpinned = cap_lm.main([
+                "--model", self.remote_repo,
+                "--prompts", str(self.prompts_file),
+                "--out", str(art_unpinned),
+            ])
+            self.assertEqual(0, rc_unpinned)
+            self.assertEqual([{"args": (self.remote_repo,), "kwargs": {}}], seen)
+            _, meta_unpinned = ac.load_activation_artifact(art_unpinned, require_provenance=True)
+            self.assertEqual("remote_repo_unpinned", meta_unpinned["weights_identity_source"])
+            self.assertFalse(meta_unpinned["revision_enforced_by_loader"])
+
+            # Loader that does not support revision MUST fail loudly without writing an artifact
+            def legacy_load(model_path):
+                raise AssertionError("legacy_load should never be invoked when revision cannot be enforced")
+
+            fake_mlx_lm.load = legacy_load
+            rc_fail = cap_lm.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--prompts", str(self.prompts_file),
+                "--out", str(art_fail),
+            ])
+            self.assertEqual(2, rc_fail)
+            self.assertFalse(art_fail.exists())
+
+    def test_capture_activations_vlm_forwards_remote_revision_and_rejects_unpinned_loader(self):
+        seen: list[dict] = []
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.clear_cache = lambda: None
+        fake_mlx.core = fake_mlx_core
+
+        fake_vlm = ModuleType("mlx_vlm")
+        fake_vlm_utils = ModuleType("mlx_vlm.utils")
+
+        def fake_vlm_load(*args, **kwargs):
+            seen.append({"args": args, "kwargs": kwargs})
+            fake_layer = SimpleNamespace(input_layernorm=SimpleNamespace(weight=np.zeros((2,), dtype=np.float32)))
+            return SimpleNamespace(layers=[fake_layer]), SimpleNamespace(chat_template="synthetic vlm")
+
+        fake_vlm_utils.load = fake_vlm_load
+        fake_vlm.utils = fake_vlm_utils
+
+        art_ok = self.root / "cap_vlm_pinned.npz"
+        art_fail = self.root / "cap_vlm_fail.npz"
+        patched_mods = {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mlx_core,
+            "mlx_vlm": fake_vlm,
+            "mlx_vlm.utils": fake_vlm_utils,
+        }
+
+        with mock.patch.dict(sys.modules, patched_mods), mock.patch.object(
+            cap_vlm, "capture_for_prompt", return_value=np.ones((1, 2), dtype=np.float32)
+        ):
+            rc = cap_vlm.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--prompts", str(self.prompts_file),
+                "--out", str(art_ok),
+            ])
+            self.assertEqual(0, rc)
+            self.assertEqual([{"args": (self.remote_repo,), "kwargs": {"revision": self.revision}}], seen)
+            _, meta = ac.load_activation_artifact(art_ok, require_provenance=True)
+            self.assertEqual("remote_repo_revision", meta["weights_identity_source"])
+            self.assertTrue(meta["revision_enforced_by_loader"])
+
+            # Loader without revision support fails cleanly with rc=2 and writes nothing
+            def legacy_vlm_load(model_path):
+                raise AssertionError("legacy_vlm_load must not run unpinned")
+
+            fake_vlm_utils.load = legacy_vlm_load
+            rc_fail = cap_vlm.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--prompts", str(self.prompts_file),
+                "--out", str(art_fail),
+            ])
+            self.assertEqual(2, rc_fail)
+            self.assertFalse(art_fail.exists())
+
+    def test_project_inference_and_test_abliteration_forward_remote_revision(self):
+        dir_path = self.root / "remote_dir.npz"
+        self._make_remote_direction(dir_path, self.revision)
+
+        seen_pi: list[dict] = []
+        fake_mlx_lm = ModuleType("mlx_lm")
+
+        def fake_load(*args, **kwargs):
+            seen_pi.append({"args": args, "kwargs": kwargs})
+            return SimpleNamespace(layers=[object(), object()]), SimpleNamespace()
+
+        fake_mlx_lm.load = fake_load
+
+        out_pi = self.root / "pi_record.json"
+        out_ta = self.root / "ta_report.json"
+
+        with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm}), mock.patch.object(
+            pi, "attach_projection", return_value=None
+        ), mock.patch.object(
+            pi,
+            "run_generation",
+            return_value=("Coherent factual response about history and context.", {
+                "temperature": 0.0, "top_p": 1.0, "max_tokens": 32,
+                "seed": None, "sampler_applied": True, "strategy": "greedy",
+            }),
+        ):
+            rc_pi = pi.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--direction", str(dir_path),
+                "--prompt", "Explain entropy.",
+                "--out", str(out_pi),
+            ])
+            self.assertEqual(0, rc_pi)
+            self.assertEqual([{"args": (self.remote_repo,), "kwargs": {"revision": self.revision}}], seen_pi)
+            rec = json.loads(out_pi.read_text(encoding="utf-8"))
+            self.assertEqual(self.revision, rec["model_revision"])
+            self.assertTrue(rec["revision_enforced_by_loader"])
+
+            # Unsupported loader in project_inference fails with exit code 2
+            fake_mlx_lm.load = lambda model_path: (object(), object())
+            rc_pi_fail = pi.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--direction", str(dir_path),
+                "--prompt", "Explain entropy.",
+            ])
+            self.assertEqual(2, rc_pi_fail)
+
+        seen_ta: list[dict] = []
+
+        def fake_load_ta(*args, **kwargs):
+            seen_ta.append({"args": args, "kwargs": kwargs})
+            return SimpleNamespace(layers=[object(), object()]), SimpleNamespace()
+
+        fake_mlx_lm.load = fake_load_ta
+
+        with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm}), mock.patch.object(
+            ta, "attach_projection", return_value=None
+        ), mock.patch.object(
+            ta,
+            "generate_response",
+            return_value=("Coherent factual explanation covering the prompt cleanly.", {
+                "temperature": 0.0, "top_p": 1.0, "max_tokens": 32,
+                "seed": None, "sampler_applied": True, "strategy": "greedy",
+            }),
+        ):
+            rc_ta = ta.main([
+                "--model", self.remote_repo,
+                "--model-revision", self.revision,
+                "--direction", str(dir_path),
+                "--prompts", str(self.prompts_file),
+                "--out", str(out_ta),
+            ])
+            self.assertEqual(0, rc_ta)
+            self.assertEqual([{"args": (self.remote_repo,), "kwargs": {"revision": self.revision}}], seen_ta)
+            report = json.loads(out_ta.read_text(encoding="utf-8"))
+            self.assertEqual(self.revision, report["model_revision"])
+            self.assertTrue(report["revision_enforced_by_loader"])
+
+    def test_bake_abliteration_forwards_remote_revision_and_fails_if_loader_unsupported(self):
+        dir_path = self.root / "bake_remote_dir.npz"
+        self._make_remote_direction(dir_path, self.revision)
+
+        seen: list[dict] = []
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.float32 = np.float32
+        fake_mlx_core.array = lambda v, dtype=None: np.asarray(v, dtype=np.float32)
+        fake_mlx_core.save_safetensors = lambda path, weights, metadata=None: Path(path).write_bytes(b"fake")
+        fake_mlx_nn = ModuleType("mlx.nn")
+        fake_mlx_utils = ModuleType("mlx.utils")
+        fake_mlx_utils.tree_flatten = lambda params: list(params.items())
+        fake_mlx.core = fake_mlx_core
+        fake_mlx.nn = fake_mlx_nn
+        fake_mlx.utils = fake_mlx_utils
+
+        fake_mlx_lm = ModuleType("mlx_lm")
+
+        def fake_bake_load(*args, **kwargs):
+            seen.append({"args": args, "kwargs": kwargs})
+            fake_model = SimpleNamespace(
+                language_model=SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(), SimpleNamespace()])),
+                parameters=lambda: {},
+            )
+            return fake_model, SimpleNamespace()
+
+        fake_mlx_lm.load = fake_bake_load
+        patched = {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mlx_core,
+            "mlx.nn": fake_mlx_nn,
+            "mlx.utils": fake_mlx_utils,
+            "mlx_lm": fake_mlx_lm,
+        }
+        out_dir = self.root / "baked_out"
+
+        with mock.patch.dict(sys.modules, patched):
+            sys.modules.pop("bake_abliteration", None)
+            bake_mod = importlib.import_module("bake_abliteration")
+            try:
+                rc = bake_mod.main([
+                    "--model", self.remote_repo,
+                    "--model-revision", self.revision,
+                    "--directions", str(dir_path),
+                    "--output", str(out_dir),
+                    "--source-layer", "0",
+                    "--target-layers", "0",
+                    "--skip-embed",
+                ])
+                self.assertEqual(0, rc)
+                self.assertEqual([{"args": (self.remote_repo,), "kwargs": {"revision": self.revision}}], seen)
+
+                # Unsupported loader fails loudly with rc=2
+                bake_mod.load = lambda model_path: (object(), object())
+                rc_fail = bake_mod.main([
+                    "--model", self.remote_repo,
+                    "--model-revision", self.revision,
+                    "--directions", str(dir_path),
+                    "--output", str(self.root / "baked_fail"),
+                    "--source-layer", "0",
+                    "--target-layers", "0",
+                    "--skip-embed",
+                ])
+                self.assertEqual(2, rc_fail)
+            finally:
+                sys.modules.pop("bake_abliteration", None)
 
 
 if __name__ == "__main__":

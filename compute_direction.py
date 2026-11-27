@@ -74,6 +74,7 @@ def compute_and_publish_direction(
     provenance = {
         "model_id": ref_meta["model_id"],
         "model_revision": ref_meta["model_revision"],
+        "revision_enforced_by_loader": bool(ref_meta.get("revision_enforced_by_loader", False)),
         "config_sha256": ref_meta.get("config_sha256"),
         "weights_identity_source": ref_meta.get("weights_identity_source"),
         "weights_fingerprint_sha256": ref_meta.get("weights_fingerprint_sha256"),

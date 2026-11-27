@@ -39,7 +39,11 @@ from abliteration_eval import (
     evaluate_response,
     summarize_evaluations,
 )
-from artifact_contract import ArtifactValidationError, load_direction_artifact
+from artifact_contract import (
+    ArtifactValidationError,
+    load_direction_artifact,
+    load_model_with_revision,
+)
 from project_inference import (
     attach_projection,
     run_generation,
@@ -121,7 +125,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--temp", type=float, default=0.0, help="Decoding temperature (default 0.0 greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling top-p")
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
-    p.add_argument("--model-revision", default=None, help="Optional explicit model revision for provenance verification")
+    p.add_argument(
+        "--model-revision",
+        default=None,
+        help="Optional explicit model revision (passed to loader as revision=... for remote repos and verified against direction provenance)",
+    )
     p.add_argument("--out", default="", help="Optional path to save full JSON A/B evaluation report")
     p.add_argument(
         "--preview-chars",
@@ -154,7 +162,16 @@ def main(argv: list[str] | None = None) -> int:
     from mlx_lm import load
 
     print(f"Loading {args.model}...")
-    model, tokenizer = load(args.model)
+    try:
+        (model, tokenizer), load_meta = load_model_with_revision(
+            load,
+            args.model,
+            model_revision=args.model_revision,
+            loader_name="mlx_lm.load",
+        )
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     print("\n=== BASELINE (no projection) ===")
     baseline_records = []
@@ -232,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         report = {
             "model": args.model,
+            "model_revision": load_meta["requested_revision"],
+            "revision_enforced_by_loader": load_meta["revision_enforced_by_loader"],
             "direction": args.direction,
             "direction_provenance": loaded["provenance"],
             "target_layers": sorted(target_layers),

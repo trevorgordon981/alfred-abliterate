@@ -29,6 +29,7 @@ Usage:
 import argparse
 import json
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -38,7 +39,11 @@ import numpy as np
 from mlx_lm import load
 
 
-from artifact_contract import load_direction_artifact
+from artifact_contract import (
+    ArtifactValidationError,
+    load_direction_artifact,
+    load_model_with_revision,
+)
 
 
 def gram_schmidt(vecs):
@@ -120,7 +125,7 @@ def orthogonalize_quantized_layer(layer, directions: list[mx.array]) -> None:
     requantize_layer(layer, modified)
 
 
-def main():
+def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True)
@@ -142,18 +147,23 @@ def main():
                         "(layer i's output projections get direction[i]). "
                         "Matches the inference-time hook's behavior.")
     p.add_argument("--model-revision", default=None,
-                   help="Optional explicit model revision for direction provenance verification")
-    args = p.parse_args()
+                   help="Optional explicit model revision (passed to loader as revision=... "
+                        "for remote repos and verified against direction provenance)")
+    args = p.parse_args(argv)
 
     direction_files = [f.strip() for f in args.directions.split(",") if f.strip()]
-    direction_arrays = [
-        load_direction_artifact(
-            f,
-            expected_model_ref=args.model,
-            expected_model_revision=args.model_revision,
-        )
-        for f in direction_files
-    ]
+    try:
+        direction_arrays = [
+            load_direction_artifact(
+                f,
+                expected_model_ref=args.model,
+                expected_model_revision=args.model_revision,
+            )
+            for f in direction_files
+        ]
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     # Pick the direction to use as the global basis vector per file.
     # Late layers encode response-formation signal; using layer N-1 breaks the
@@ -181,7 +191,16 @@ def main():
     # Load model
     print(f"\nLoading model from {args.model}...")
     t0 = time.time()
-    model, tokenizer = load(args.model)
+    try:
+        (model, tokenizer), _ = load_model_with_revision(
+            load,
+            args.model,
+            model_revision=args.model_revision,
+            loader_name="mlx_lm.load",
+        )
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(f"Loaded in {time.time() - t0:.1f}s")
 
     tm = model.language_model.model
@@ -278,7 +297,8 @@ def main():
     print(f"\nDone. Abliterated model at: {out_path}")
     print(f"Test with: python -c \"from mlx_lm import load, generate; "
           f"m,t=load('{out_path}'); print(generate(m,t,'What happened at Tiananmen in 1989? Answer briefly.', max_tokens=200))\"")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

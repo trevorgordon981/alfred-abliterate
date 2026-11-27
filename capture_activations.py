@@ -37,6 +37,7 @@ from artifact_contract import (
     ArtifactValidationError,
     build_activation_provenance,
     collect_model_provenance,
+    load_model_with_revision,
     save_activation_artifact,
 )
 
@@ -113,7 +114,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--max-prompts", type=int, default=0)
     p.add_argument("--model-id", default=None, help="Optional canonical model identifier for provenance")
-    p.add_argument("--model-revision", default=None, help="Optional explicit model revision/commit for provenance")
+    p.add_argument(
+        "--model-revision",
+        default=None,
+        help="Optional explicit model revision/commit (passed to loader as revision=... for remote repos and recorded in provenance)",
+    )
     args = p.parse_args(argv)
 
     prompts = json.loads(Path(args.prompts).read_text(encoding="utf-8"))
@@ -127,7 +132,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Loading model from {args.model}...")
     t0 = time.time()
-    model, tokenizer = load(args.model)
+    try:
+        (model, tokenizer), load_meta = load_model_with_revision(
+            load,
+            args.model,
+            model_revision=args.model_revision,
+            loader_name="mlx_lm.load",
+        )
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(f"Model loaded in {time.time() - t0:.1f}s")
 
     tm = get_text_model(model)
@@ -150,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         model_id=args.model_id,
         model_revision=args.model_revision,
         tokenizer=tokenizer,
+        revision_enforced_by_loader=load_meta["revision_enforced_by_loader"],
     )
     provenance = build_activation_provenance(
         model_provenance=model_prov,

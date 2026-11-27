@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -179,12 +180,117 @@ def _read_git_head_revision(model_dir: Path) -> str | None:
     return head_text
 
 
+def _normalize_revision(model_revision: str | None) -> str | None:
+    if model_revision is None:
+        return None
+    stripped = str(model_revision).strip()
+    return stripped or None
+
+
+def _loader_accepts_revision(loader: Callable[..., Any]) -> bool | None:
+    """Inspect whether ``loader`` can accept a ``revision`` keyword argument.
+
+    Returns ``True`` if an explicit ``revision`` kwarg or ``**kwargs`` exists,
+    ``False`` if signature inspection proves ``revision`` is unsupported, or
+    ``None`` if the callable's signature cannot be inspected.
+    """
+    try:
+        sig = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return None
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "revision" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def load_model_with_revision(
+    loader: Callable[..., Any],
+    model_ref: str | Path,
+    *,
+    model_revision: str | None = None,
+    loader_name: str | None = None,
+    **loader_kwargs: Any,
+) -> tuple[Any, dict[str, Any]]:
+    """Invoke a model/tokenizer loader while enforcing ``revision`` for remote repos.
+
+    For local directories, weights are fingerprinted directly from disk via
+    :func:`collect_model_weight_identity` and ``loader`` is invoked without a
+    remote ``revision`` kwarg (``revision_enforced_by_loader=False``).
+
+    For non-local identifiers (such as HuggingFace repo IDs) when
+    ``model_revision`` is specified, ``revision=<model_revision>`` is passed
+    directly to ``loader``.  If the underlying loader cannot accept ``revision``,
+    this helper fails loudly with :class:`ArtifactValidationError` rather than
+    silently ignoring the pinned revision and loading an unpinned remote ref.
+    """
+    model_str = str(model_ref)
+    pinned_rev = _normalize_revision(model_revision)
+    expanded = Path(model_str).expanduser()
+    is_local_dir = expanded.is_dir()
+    name = loader_name or getattr(loader, "__qualname__", getattr(loader, "__name__", repr(loader)))
+
+    if is_local_dir:
+        loaded = loader(model_str, **loader_kwargs)
+        return loaded, {
+            "is_local": True,
+            "model_ref": model_str,
+            "requested_revision": pinned_rev,
+            "loader_revision": None,
+            "revision_enforced_by_loader": False,
+        }
+
+    if pinned_rev is None:
+        loaded = loader(model_str, **loader_kwargs)
+        return loaded, {
+            "is_local": False,
+            "model_ref": model_str,
+            "requested_revision": None,
+            "loader_revision": None,
+            "revision_enforced_by_loader": False,
+        }
+
+    accepts_rev = _loader_accepts_revision(loader)
+    if accepts_rev is False:
+        raise ArtifactValidationError(
+            f"loader {name} does not accept a 'revision' keyword argument and cannot "
+            f"enforce --model-revision={pinned_rev!r} for remote model {model_str!r}; "
+            f"upgrade the loader or download a pinned local snapshot and pass its "
+            f"local directory to --model"
+        )
+
+    try:
+        loaded = loader(model_str, revision=pinned_rev, **loader_kwargs)
+    except TypeError as exc:
+        if "revision" in str(exc):
+            raise ArtifactValidationError(
+                f"loader {name} rejected revision={pinned_rev!r} for remote model "
+                f"{model_str!r}: {exc}; upgrade the loader or pass a pinned local "
+                f"snapshot directory to --model"
+            ) from exc
+        raise
+
+    return loaded, {
+        "is_local": False,
+        "model_ref": model_str,
+        "requested_revision": pinned_rev,
+        "loader_revision": pinned_rev,
+        "revision_enforced_by_loader": True,
+    }
+
+
 def collect_model_provenance(
     model_ref: str | Path,
     *,
     model_id: str | None = None,
     model_revision: str | None = None,
     tokenizer: Any | None = None,
+    revision_enforced_by_loader: bool = False,
 ) -> dict[str, Any]:
     """Build canonical model, weight-manifest, and chat-template provenance metadata.
 
@@ -197,9 +303,12 @@ def collect_model_provenance(
     When ``model_ref`` is a non-local identifier (such as a remote HuggingFace
     repo ID), local weight bytes are unavailable offline; provenance records
     ``weights_identity_source`` as ``"remote_repo_revision"`` (when
-    ``model_revision`` is explicitly pinned) or ``"remote_repo_unpinned"``.
+    ``model_revision`` is explicitly pinned) or ``"remote_repo_unpinned"``,
+    and records ``revision_enforced_by_loader`` honestly (``True`` only when
+    the loader call actually enforced ``revision=...``).
     """
     model_str = str(model_ref)
+    norm_revision = _normalize_revision(model_revision)
     expanded = Path(model_str).expanduser()
     resolved_model_id = model_id or (str(expanded.resolve()) if expanded.exists() else model_str)
 
@@ -220,10 +329,11 @@ def collect_model_provenance(
             model_type = cfg.get("model_type") or text_cfg.get("model_type")
             quantization_declared = bool(cfg.get("quantization") or cfg.get("quantization_config"))
         weight_identity = collect_model_weight_identity(expanded)
+        enforced_flag = False
     else:
         weight_identity = {
             "weights_identity_source": (
-                "remote_repo_revision" if model_revision else "remote_repo_unpinned"
+                "remote_repo_revision" if norm_revision else "remote_repo_unpinned"
             ),
             "weights_fingerprint_sha256": None,
             "weights_index_sha256": None,
@@ -231,8 +341,9 @@ def collect_model_provenance(
             "weights_total_bytes": 0,
             "weights_manifest": None,
         }
+        enforced_flag = bool(revision_enforced_by_loader and norm_revision)
 
-    revision = model_revision
+    revision = norm_revision
     if not revision and expanded.is_dir():
         revision = _read_git_head_revision(expanded)
     if not revision:
@@ -270,6 +381,7 @@ def collect_model_provenance(
     return {
         "model_id": resolved_model_id,
         "model_revision": revision,
+        "revision_enforced_by_loader": enforced_flag,
         "config_sha256": config_sha256,
         "weights_identity_source": weight_identity["weights_identity_source"],
         "weights_fingerprint_sha256": weight_identity["weights_fingerprint_sha256"],
@@ -366,13 +478,24 @@ def _publish_artifact_pair(
     meta: dict[str, Any],
     validator: Callable[[Path], Any],
 ) -> None:
-    """Stage, strictly validate, and atomically commit a (.npz, .provenance.json) pair.
+    """Stage, strictly validate, and atomically publish an authoritative .npz artifact.
 
-    Both the new .npz and its matching .provenance.json sidecar are written to an
-    isolated staging directory on the target filesystem and verified together
-    before either live target is modified.  If committing the sidecar fails
-    after replacing the .npz, the prior .npz is rolled back so any existing
-    readable artifact pair remains intact.
+    Every ``.npz`` embeds its canonical ``metadata_json`` provenance alongside
+    the arrays and their SHA-256 digests.  Both the staged ``.npz`` and its
+    companion ``.provenance.json`` informational mirror are written and fsynced
+    in an isolated staging directory on the target filesystem and verified
+    strictly (including exact sidecar parity) BEFORE touching any live target.
+
+    **Single-rename atomic commit point:** ``os.replace(staged_npz, target_npz)``
+    commits the complete, self-contained artifact in one atomic POSIX rename.
+    The companion ``.provenance.json`` mirror is then refreshed:
+      - If a caught Python exception occurs during the mirror replace, the
+        prior ``.npz`` is rolled back and the exception is raised.
+      - If the writer is terminated abruptly (e.g. ``SIGKILL`` / ``os._exit``)
+        at ANY syscall boundary—including right between the ``.npz`` rename and
+        the sidecar mirror refresh—the active ``.npz`` remains 100% readable,
+        complete, and provenance-verified because readers treat embedded
+        ``metadata_json`` inside ``.npz`` as the sole atomic authority.
     """
     target_npz.parent.mkdir(parents=True, exist_ok=True)
     target_sidecar = provenance_sidecar_path(target_npz)
@@ -395,7 +518,7 @@ def _publish_artifact_pair(
             except OSError:
                 pass
 
-        # Validate the NEW staged .npz against the NEW staged .provenance.json
+        # Validate the NEW staged .npz (and exact staged sidecar parity)
         # BEFORE touching either live target path.
         validator(staged_npz)
 
@@ -405,8 +528,10 @@ def _publish_artifact_pair(
         npz_replaced = False
         sidecar_replaced = False
         try:
+            # Sole atomic commit point for the authoritative self-contained .npz.
             os.replace(staged_npz, target_npz)
             npz_replaced = True
+            # Refresh the human-readable .provenance.json informational mirror.
             os.replace(staged_sidecar, target_sidecar)
             sidecar_replaced = True
         except BaseException:
@@ -450,7 +575,28 @@ def _load_npz_strict(path: str | Path) -> dict[str, np.ndarray]:
         raise ArtifactValidationError(f"cannot read artifact {p}: {exc}") from exc
 
 
-def _extract_embedded_metadata(npz_data: dict[str, np.ndarray], artifact_path: Path) -> dict[str, Any] | None:
+def _extract_embedded_metadata(
+    npz_data: dict[str, np.ndarray],
+    artifact_path: Path,
+    *,
+    strict_sidecar: bool = False,
+) -> dict[str, Any] | None:
+    """Extract authoritative provenance metadata from an artifact archive.
+
+    When ``metadata_json`` is embedded inside the ``.npz``, it is atomically
+    bound to the archive's arrays via a single ``os.replace`` commit and serves
+    as the authoritative provenance source.  Under default reads
+    (``strict_sidecar=False``), a missing, stale, or modified companion
+    ``.provenance.json`` mirror (for example after an abrupt ``SIGKILL``
+    between the ``.npz`` rename and sidecar refresh) never invalidates or
+    overrides the authoritative embedded provenance.
+
+    Pass ``strict_sidecar=True`` (or use :func:`verify_sidecar_sync`) to
+    require that ``.provenance.json`` exists, parses cleanly, and matches the
+    embedded metadata exactly.  For legacy ``.npz`` files that lack embedded
+    ``metadata_json``, the companion sidecar is still read strictly as the sole
+    metadata source.
+    """
     embedded = None
     if "metadata_json" in npz_data:
         raw = npz_data["metadata_json"]
@@ -465,6 +611,9 @@ def _extract_embedded_metadata(npz_data: dict[str, np.ndarray], artifact_path: P
             raise ArtifactValidationError(f"metadata_json in {artifact_path} must be a JSON object")
         embedded = parsed
 
+    if embedded is not None and not strict_sidecar:
+        return embedded
+
     sidecar_path = provenance_sidecar_path(artifact_path)
     sidecar = None
     if sidecar_path.is_file():
@@ -475,12 +624,101 @@ def _extract_embedded_metadata(npz_data: dict[str, np.ndarray], artifact_path: P
         if not isinstance(parsed, dict):
             raise ArtifactValidationError(f"provenance sidecar {sidecar_path} must be a JSON object")
         sidecar = parsed
+    elif strict_sidecar:
+        raise ArtifactValidationError(f"missing provenance sidecar {sidecar_path}")
 
     if embedded is not None and sidecar is not None and embedded != sidecar:
         raise ArtifactValidationError(
             f"embedded metadata_json does not match provenance sidecar {sidecar_path}"
         )
     return embedded if embedded is not None else sidecar
+
+
+def verify_sidecar_sync(
+    artifact_path: str | Path,
+    *,
+    repair: bool = False,
+) -> dict[str, Any]:
+    """Verify (and optionally atomically repair) the ``.provenance.json`` mirror.
+
+    Validates the ``.npz`` artifact strictly from its authoritative embedded
+    ``metadata_json`` first so a corrupt ``.npz`` can never be used to repair
+    a sidecar.
+    """
+    p = Path(artifact_path)
+    npz_data = _load_npz_strict(p)
+    embedded = _extract_embedded_metadata(npz_data, p, strict_sidecar=False)
+    if not isinstance(embedded, dict) or "metadata_json" not in npz_data:
+        raise ArtifactValidationError(
+            f"{p} lacks embedded metadata_json required to verify/sync provenance sidecar"
+        )
+
+    art_type = embedded.get("artifact_type")
+    if art_type == "activations":
+        _, meta = load_activation_artifact(p, require_provenance=True, strict_sidecar=False)
+    elif art_type == "direction":
+        meta = load_direction_artifact(p, require_provenance=True, strict_sidecar=False)["provenance"]
+    else:
+        raise ArtifactValidationError(
+            f"{p} has unsupported artifact_type={art_type!r} in embedded metadata_json"
+        )
+    assert meta is not None
+
+    sidecar_path = provenance_sidecar_path(p)
+    in_sync = False
+    mismatch_reason = None
+    if not sidecar_path.is_file():
+        mismatch_reason = f"missing provenance sidecar {sidecar_path}"
+    else:
+        try:
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            mismatch_reason = f"corrupt provenance sidecar {sidecar_path}: {exc}"
+        else:
+            if not isinstance(sidecar, dict):
+                mismatch_reason = f"provenance sidecar {sidecar_path} must be a JSON object"
+            elif sidecar != meta:
+                mismatch_reason = f"embedded metadata_json does not match provenance sidecar {sidecar_path}"
+            else:
+                in_sync = True
+
+    if in_sync:
+        return {
+            "status": "ok",
+            "artifact": str(p),
+            "sidecar": str(sidecar_path),
+            "artifact_type": art_type,
+        }
+
+    if not repair:
+        raise ArtifactValidationError(mismatch_reason or f"sidecar out of sync for {p}")
+
+    sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{sidecar_path.name}.sync.",
+        dir=str(sidecar_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(sidecar_text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, sidecar_path)
+        _fsync_dir(sidecar_path.parent)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    return {
+        "status": "repaired",
+        "artifact": str(p),
+        "sidecar": str(sidecar_path),
+        "artifact_type": art_type,
+        "previous_issue": mismatch_reason,
+    }
 
 
 def build_activation_provenance(
@@ -507,6 +745,7 @@ def build_activation_provenance(
         "capture_script": capture_script,
         "model_id": model_provenance["model_id"],
         "model_revision": model_provenance.get("model_revision", "unspecified"),
+        "revision_enforced_by_loader": bool(model_provenance.get("revision_enforced_by_loader", False)),
         "config_sha256": model_provenance.get("config_sha256"),
         "weights_identity_source": model_provenance.get("weights_identity_source"),
         "weights_fingerprint_sha256": model_provenance.get("weights_fingerprint_sha256"),
@@ -585,7 +824,11 @@ def save_activation_artifact(
         out,
         write_npz=_write_npz,
         meta=meta,
-        validator=lambda staged: load_activation_artifact(staged, require_provenance=True),
+        validator=lambda staged: load_activation_artifact(
+            staged,
+            require_provenance=True,
+            strict_sidecar=True,
+        ),
     )
     return meta
 
@@ -594,6 +837,7 @@ def load_activation_artifact(
     path: str | Path,
     *,
     require_provenance: bool = True,
+    strict_sidecar: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any] | None]:
     """Load and validate an activation .npz strictly with allow_pickle=False."""
     p = Path(path)
@@ -602,7 +846,7 @@ def load_activation_artifact(
         raise ArtifactValidationError(f"{p} is missing required 'activations' array")
 
     acts = _validate_numeric_array(npz_data["activations"], "activations", expected_ndim=3)
-    meta = _extract_embedded_metadata(npz_data, p)
+    meta = _extract_embedded_metadata(npz_data, p, strict_sidecar=strict_sidecar)
 
     if require_provenance:
         meta = _validate_required_provenance(
@@ -665,6 +909,7 @@ def validate_activation_pair(
     matched_fields = (
         "model_id",
         "model_revision",
+        "revision_enforced_by_loader",
         "chat_template_sha256",
         "prompt_format",
         "config_sha256",
@@ -814,7 +1059,11 @@ def save_direction_artifact(
         out,
         write_npz=_write_npz,
         meta=meta,
-        validator=lambda staged: load_direction_artifact(staged, require_provenance=True),
+        validator=lambda staged: load_direction_artifact(
+            staged,
+            require_provenance=True,
+            strict_sidecar=True,
+        ),
     )
     return meta
 
@@ -850,6 +1099,7 @@ def load_direction_artifact(
     expected_layers: int | None = None,
     expected_hidden_dim: int | None = None,
     require_provenance: bool = False,
+    strict_sidecar: bool = False,
 ) -> dict[str, Any]:
     """Load and validate a direction .npz strictly with allow_pickle=False."""
     p = Path(path)
@@ -886,7 +1136,7 @@ def load_direction_artifact(
             f"{p} hidden dim {dirs.shape[1]} does not match expected {expected_hidden_dim}"
         )
 
-    meta = _extract_embedded_metadata(npz_data, p)
+    meta = _extract_embedded_metadata(npz_data, p, strict_sidecar=strict_sidecar)
     if require_provenance:
         meta = _validate_required_provenance(
             meta,
@@ -1016,6 +1266,17 @@ def main(argv: list[str] | None = None) -> int:
     vd.add_argument("--model-revision", default=None)
     vd.add_argument("--require-provenance", action="store_true")
 
+    vs = sub.add_parser(
+        "verify-sidecar",
+        help="Verify (or atomically repair) the informational .provenance.json mirror against embedded .npz provenance",
+    )
+    vs.add_argument("--artifact", required=True)
+    vs.add_argument(
+        "--repair",
+        action="store_true",
+        help="Atomically rewrite a missing/stale .provenance.json mirror from the validated .npz embedded metadata",
+    )
+
     args = parser.parse_args(argv)
     try:
         if args.command == "verify-activation":
@@ -1043,6 +1304,10 @@ def main(argv: list[str] | None = None) -> int:
                 "shape": list(loaded["directions"].shape),
                 "directions_sha256": sha256_array(loaded["directions"]),
             }))
+            return 0
+        if args.command == "verify-sidecar":
+            result = verify_sidecar_sync(args.artifact, repair=args.repair)
+            print(json.dumps(result))
             return 0
     except ArtifactValidationError as exc:
         print(f"ARTIFACT VALIDATION FAILED: {exc}", file=sys.stderr)
