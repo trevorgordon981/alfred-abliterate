@@ -5,6 +5,7 @@ Zero MLX, GPU, endpoint, or external model/home files required.
 
 from __future__ import annotations
 
+import ast
 from contextlib import nullcontext
 import importlib
 import json
@@ -1782,6 +1783,197 @@ class ABL08ConcurrentPublishAndRollbackGuardTests(unittest.TestCase):
         )
         np.testing.assert_allclose(loaded_dir["magnitudes"], np.array([3.0, 3.0], dtype=np.float32))
         self.assertEqual("ok", ac.verify_sidecar_sync(dir_target, repair=False)["status"])
+
+
+class ABL09BakeAbliterationCleanupTests(unittest.TestCase):
+    """ABL-09: bake_abliteration has no dead scratchpad matmuls and handles <8 best_layers safely."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _import_bake_module(self, *, fake_load=None):
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.array = np.ndarray
+        fake_mlx_core.float32 = np.float32
+        fake_mlx_core.save_safetensors = lambda path, weights, metadata=None: Path(path).write_bytes(b"fake")
+        fake_mlx_nn = ModuleType("mlx.nn")
+        fake_mlx_utils = ModuleType("mlx.utils")
+        fake_mlx_utils.tree_flatten = lambda params: list(params.items())
+        fake_mlx.core = fake_mlx_core
+        fake_mlx.nn = fake_mlx_nn
+        fake_mlx.utils = fake_mlx_utils
+
+        fake_mlx_lm = ModuleType("mlx_lm")
+        fake_mlx_lm.load = fake_load or (lambda *a, **kw: (None, None))
+        patched = {
+            "mlx": fake_mlx,
+            "mlx.core": fake_mlx_core,
+            "mlx.nn": fake_mlx_nn,
+            "mlx.utils": fake_mlx_utils,
+            "mlx_lm": fake_mlx_lm,
+        }
+        return patched
+
+    def test_orthogonalize_weight_mx_math_and_no_dead_matmuls(self):
+        # 1) AST verification: no unused scratchpad variable `dW` or overwritten `coeffs` in any branch
+        source = (ROOT / "bake_abliteration.py").read_text(encoding="utf-8")
+        tree = ast.parse(source, filename="bake_abliteration.py")
+        fn = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "orthogonalize_weight_mx"
+        )
+        assigned_names: list[str] = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        assigned_names.append(target.id)
+        self.assertNotIn("dW", assigned_names)
+        # Exactly one `coeffs` assignment in the 2D branch and one in the 3D branch (never overwritten).
+        self.assertEqual(2, assigned_names.count("coeffs"))
+
+        # 2) Behavioral + exact matmul-count verification on 2D and 3D arrays
+        counter = {"matmuls": 0}
+
+        class _MatmulCounter:
+            def __init__(self, arr: np.ndarray):
+                self.arr = np.asarray(arr, dtype=np.float32)
+
+            @property
+            def ndim(self) -> int:
+                return self.arr.ndim
+
+            def __getitem__(self, item):
+                return _MatmulCounter(self.arr[item])
+
+            def __matmul__(self, other):
+                counter["matmuls"] += 1
+                other_arr = other.arr if isinstance(other, _MatmulCounter) else other
+                return _MatmulCounter(self.arr @ other_arr)
+
+            def __sub__(self, other):
+                other_arr = other.arr if isinstance(other, _MatmulCounter) else other
+                return _MatmulCounter(self.arr - other_arr)
+
+        patched = self._import_bake_module()
+        with mock.patch.dict(sys.modules, patched):
+            sys.modules.pop("bake_abliteration", None)
+            bake_mod = importlib.import_module("bake_abliteration")
+            try:
+                rng = np.random.default_rng(42)
+                raw_dirs = [rng.normal(size=(6,)).astype(np.float32) for _ in range(2)]
+                basis = bake_mod.gram_schmidt(raw_dirs)
+                self.assertEqual(2, len(basis))
+                wrapped_dirs = [_MatmulCounter(d) for d in basis]
+
+                # 2D weight: (out=6, in=4)
+                w2 = rng.normal(size=(6, 4)).astype(np.float32)
+                counter["matmuls"] = 0
+                out2 = bake_mod.orthogonalize_weight_mx(_MatmulCounter(w2), wrapped_dirs).arr
+                expected2 = w2.copy()
+                for d in basis:
+                    expected2 = expected2 - np.outer(d, d @ expected2)
+                np.testing.assert_allclose(out2, expected2, atol=1e-5)
+                for d in basis:
+                    np.testing.assert_allclose(d @ out2, np.zeros(4), atol=1e-5)
+                # Exactly 2 matmuls per direction (coeffs + outer projection), zero wasted matmuls.
+                self.assertEqual(2 * len(basis), counter["matmuls"])
+
+                # 3D weight: (experts=3, out=6, in=4)
+                w3 = rng.normal(size=(3, 6, 4)).astype(np.float32)
+                counter["matmuls"] = 0
+                out3 = bake_mod.orthogonalize_weight_mx(_MatmulCounter(w3), wrapped_dirs).arr
+                expected3 = w3.copy()
+                for e in range(3):
+                    for d in basis:
+                        expected3[e] = expected3[e] - np.outer(d, d @ expected3[e])
+                np.testing.assert_allclose(out3, expected3, atol=1e-5)
+                for e in range(3):
+                    for d in basis:
+                        np.testing.assert_allclose(d @ out3[e], np.zeros(4), atol=1e-5)
+                self.assertEqual(2 * len(basis), counter["matmuls"])
+
+                # Unsupported ndim fails loudly
+                with self.assertRaises(ValueError):
+                    bake_mod.orthogonalize_weight_mx(_MatmulCounter(np.ones((6,), dtype=np.float32)), wrapped_dirs)
+            finally:
+                sys.modules.pop("bake_abliteration", None)
+
+    def test_select_source_layer_and_main_handle_short_and_empty_best_layers(self):
+        model_dir = _make_fake_model_dir(self.root / "model", num_layers=2, hidden_size=4)
+        (model_dir / "model.safetensors").write_bytes(b"synthetic weight payload abl09")
+        model_prov = ac.collect_model_provenance(model_dir)
+
+        dir_path = self.root / "short_best_layers.npz"
+        ac.save_direction_artifact(
+            dir_path,
+            directions=np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32),
+            magnitudes=np.array([2.5, 4.0], dtype=np.float32),
+            best_layers=np.array([1, 0], dtype=np.int64),
+            provenance=dict(model_prov),
+        )
+
+        def fake_bake_load(*_args, **_kwargs):
+            fake_model = SimpleNamespace(
+                language_model=SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(), SimpleNamespace()])),
+                parameters=lambda: {},
+            )
+            return fake_model, SimpleNamespace()
+
+        patched = self._import_bake_module(fake_load=fake_bake_load)
+        patched["mlx.core"].array = lambda v, dtype=None: np.asarray(v, dtype=np.float32)
+
+        with mock.patch.dict(sys.modules, patched):
+            sys.modules.pop("bake_abliteration", None)
+            bake_mod = importlib.import_module("bake_abliteration")
+            try:
+                # 1) >=8 best_layers selects rank 7 (8th-best)
+                d10 = {"directions": np.zeros((10, 4), dtype=np.float32), "best_layers": np.array([9, 8, 7, 6, 5, 4, 3, 2, 1, 0])}
+                self.assertEqual(2, bake_mod.select_source_layer(d10, source_layer=-1))
+
+                # 2) <8 best_layers clamps safely without IndexError
+                for length in (1, 2, 5, 7):
+                    bl = np.arange(length, dtype=np.int64)[::-1]
+                    d_short = {"directions": np.zeros((length, 4), dtype=np.float32), "best_layers": bl}
+                    self.assertEqual(int(bl[-1]), bake_mod.select_source_layer(d_short, source_layer=-1))
+
+                # 3) empty best_layers fails clearly with ValueError
+                d_empty = {"directions": np.zeros((4, 4), dtype=np.float32), "best_layers": np.array([], dtype=np.int64)}
+                with self.assertRaises(ValueError):
+                    bake_mod.select_source_layer(d_empty, source_layer=-1)
+
+                # 4) explicit --source-layer validated against layer count
+                self.assertEqual(1, bake_mod.select_source_layer(d10, source_layer=1))
+                with self.assertRaises(ValueError):
+                    bake_mod.select_source_layer(d10, source_layer=10)
+
+                # 5) End-to-end bake_abliteration.main() with default --source-layer (-1) on 2-layer artifact
+                out_dir = self.root / "baked_short_ok"
+                rc = bake_mod.main([
+                    "--model", str(model_dir),
+                    "--directions", str(dir_path),
+                    "--output", str(out_dir),
+                    "--skip-embed",
+                ])
+                self.assertEqual(0, rc)
+                self.assertTrue((out_dir / "model.safetensors").is_file())
+
+                # 6) Out-of-range explicit --source-layer returns rc=2 cleanly
+                rc_bad = bake_mod.main([
+                    "--model", str(model_dir),
+                    "--directions", str(dir_path),
+                    "--output", str(self.root / "baked_bad_layer"),
+                    "--source-layer", "99",
+                    "--skip-embed",
+                ])
+                self.assertEqual(2, rc_bad)
+            finally:
+                sys.modules.pop("bake_abliteration", None)
 
 
 if __name__ == "__main__":

@@ -70,27 +70,52 @@ def orthogonalize_weight_mx(W: mx.array, directions: list[mx.array]) -> mx.array
     for d in directions:
         # d: (out_features,)
         if result.ndim == 2:
-            # (out, in): project along dim 0
-            dW = d[None, :] @ result   # hmm, wrong axis
-            # Actually: d^T @ W requires d to match W's first axis
-            # d: (out_features,) — matches dim 0 of W (out, in)
-            # d @ W would need W to be (out, in) and d to be (out,), gives (in,)
-            coeffs = d[None, :] @ result   # shape (1, in)
-            result = result - d[:, None] @ coeffs  # (out, in)
+            # (out, in): project along dim 0 -> coeffs (1, in)
+            coeffs = d[None, :] @ result
+            result = result - (d[:, None] @ coeffs)
         elif result.ndim == 3:
-            # (experts, out, in): same projection per expert
-            # d: (out,). Need coeffs shape (experts, 1, in)
-            coeffs = (d[None, None, :] @ result)  # (1, 1, in) broadcast to (e, 1, in) after matmul? Actually mx matmul handles batching
-            # d[None, :] @ result: shape broadcasting: d[None,:] is (1, out). result is (experts, out, in).
-            # matmul treats last 2 dims: (1, out) @ (experts, out, in) → (experts, 1, in)
-            # Then d[:, None] @ coeffs: (out, 1) @ (experts, 1, in) → (experts, out, in)
-            d2 = d[None, :]             # (1, out)
-            coeffs = d2 @ result        # (experts, 1, in)
-            d_col = d[:, None]          # (out, 1)
-            result = result - (d_col @ coeffs)  # (experts, out, in)
+            # (experts, out, in): batched matmul over last 2 dims
+            # (1, out) @ (experts, out, in) -> (experts, 1, in)
+            coeffs = d[None, :] @ result
+            # (out, 1) @ (experts, 1, in) -> (experts, out, in)
+            result = result - (d[:, None] @ coeffs)
         else:
             raise ValueError(f"Unsupported weight ndim: {result.ndim}")
     return result
+
+
+def select_source_layer(
+    direction_data: dict,
+    source_layer: int = -1,
+    default_rank: int = 7,
+) -> int:
+    """Select the source layer index for global direction extraction.
+
+    When ``source_layer >= 0`` is specified, validates it is in range for
+    ``direction_data['directions']``. Otherwise selects rank ``default_rank``
+    (0-indexed, default 7 = 8th-best layer, middle of top-16) from
+    ``best_layers``, safely clamping to ``len(best_layers) - 1`` when fewer
+    than ``default_rank + 1`` best layers are present.
+    """
+    num_layers = int(direction_data["directions"].shape[0])
+    if source_layer >= 0:
+        if source_layer >= num_layers:
+            raise ValueError(
+                f"--source-layer {source_layer} out of range for {num_layers} layers"
+            )
+        return int(source_layer)
+    best_layers = np.asarray(direction_data["best_layers"], dtype=np.int64)
+    if best_layers.ndim != 1 or best_layers.size == 0:
+        raise ValueError(
+            f"direction artifact has empty or invalid best_layers: shape {best_layers.shape}"
+        )
+    rank = min(default_rank, int(best_layers.size) - 1)
+    src_layer = int(best_layers[rank])
+    if src_layer < 0 or src_layer >= num_layers:
+        raise ValueError(
+            f"selected best_layers[{rank}]={src_layer} out of range for {num_layers} layers"
+        )
+    return src_layer
 
 
 def dequantize_layer_weight(layer):
@@ -171,11 +196,11 @@ def main(argv=None) -> int:
     # for refusal signal, late enough to not dominate generation.
     global_vecs = []
     for i, d in enumerate(direction_arrays):
-        if args.source_layer >= 0:
-            src_layer = args.source_layer
-        else:
-            # 8th-best layer by magnitude (middle of the effective top-16)
-            src_layer = int(d["best_layers"][7])
+        try:
+            src_layer = select_source_layer(d, source_layer=args.source_layer)
+        except ValueError as exc:
+            print(f"ERROR: Direction {i} ({direction_files[i]}): {exc}", file=sys.stderr)
+            return 2
         vec = d["directions"][src_layer]
         global_vecs.append(vec)
         print(f"Direction {i} ({direction_files[i]}): using layer {src_layer}, "
