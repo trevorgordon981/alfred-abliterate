@@ -1,0 +1,3 @@
+# Optional OpenAI-compatible HTTP API evaluation helper (test_api.py)
+-r requirements-offline.txt
+httpx

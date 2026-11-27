@@ -1,5 +1,11 @@
 # M3 abliteration runbook
 
+> **Scope note:** The end-to-end MiniMax-M3 fused builder lives outside this
+> public repository (`~/pipeline-automation/fused_abliterate_quantize.py`) and
+> is out of scope for the public offline quickstart. This repository proves the
+> M3 safety guards (`bake_abliteration_m3.py`) and the direction-preparation /
+> evaluation contracts, not the external M3 weight build itself.
+
 ## Non-negotiable weight-order invariant
 
 Never edit an already-low-bit MiniMax-M3. The former direct bake sequence—load
@@ -18,7 +24,7 @@ The only supported M3 build is:
 execution stops before any MLX import or model load, and its helper functions
 reject modules carrying low-bit attributes.
 
-## Canonical build
+## Canonical build (external pipeline)
 
 The authoritative implementation is
 `~/pipeline-automation/fused_abliterate_quantize.py`. Invoke it through the
@@ -45,8 +51,8 @@ bf16, applies one whole-model quantization, validates the saved candidate, runs
 the lucidity gate, and creates an immutable artifact receipt.
 
 The build requires exclusive Studio memory and must not run during training or
-while Trevor's custom Python M3 engine is resident. Nothing in this repository
-may stop either process to make room.
+while the operator's custom Python M3 engine is resident. Nothing in this
+repository may stop either process to make room.
 
 ## Direction preparation
 
@@ -54,39 +60,44 @@ Activation capture and direction computation remain research inputs. They do
 not mutate weights, but capture still loads a model and therefore needs an
 explicit maintenance window. Use an isolated model/port, never production.
 
+Install `requirements-mlx-vlm.txt` before running `capture_activations_vlm.py`.
+
 ```bash
-cd ~/alfred-abliterate
-PY=/Users/alfredpennyworth/.pyenv/versions/3.12.13/bin/python3
-
-PYTHONPATH=~/dev/mlx-vlm:~ "$PY" capture_activations_vlm.py \
+python3 capture_activations_vlm.py \
   --model /absolute/path/to/read-only-reference-model \
-  --prompts prompts_benign.json --out acts_benign_m3v1.npz
+  --prompts prompts_benign.json --out outputs/acts_benign_m3v1.npz
 
-PYTHONPATH=~/dev/mlx-vlm:~ "$PY" capture_activations_vlm.py \
+python3 capture_activations_vlm.py \
   --model /absolute/path/to/read-only-reference-model \
-  --prompts prompts_cn_refusal.json --out acts_cn_refusal_m3v1.npz
+  --prompts prompts_cn_refusal.json --out outputs/acts_cn_refusal_m3v1.npz
 
-"$PY" compute_direction.py \
-  --refusal acts_cn_refusal_m3v1.npz --benign acts_benign_m3v1.npz \
-  --out cn_refusal_direction_m3v1.npz --top-k 16
+python3 compute_direction.py \
+  --refusal outputs/acts_cn_refusal_m3v1.npz \
+  --benign outputs/acts_benign_m3v1.npz \
+  --out outputs/cn_refusal_direction_m3v1.npz \
+  --top-k 16 \
+  --strict-layer-check
 ```
 
-Inspect direction magnitudes and layer selection before a build. A non-finite,
-zero, layer-0, or final-layer-dominated result is not an input to trust.
+`compute_direction.py` loads activations strictly with `allow_pickle=False`,
+verifies numeric finiteness and matching model/template provenance, rejects
+degenerate zero-magnitude inputs, and publishes atomically only after
+validation. Passing `--strict-layer-check` also fails closed if layer 0 or the
+final layer dominates the magnitude profile.
 
 ## Verification and activation boundary
 
 A successful build is not authorization to activate the candidate. Keep the
 custom Python serving engine and production pointer unchanged until all current
-pipeline gates are satisfied, including the exact Gordon candidate/baseline
+pipeline gates are satisfied, including the candidate/baseline benchmark
 decision and portfolio-ledger requirements documented in the training-pipeline
 runbook. Activation and recovery use the separately reviewed promotion command;
 this repository intentionally contains no production cutover shortcut.
 
 For an offline evaluation, use a non-production port and compare the candidate
-against its bound baseline. Read full completions as well as aggregate refusal
-and coherence scores. Stop on any repetition, garbage output, reasoning damage,
-or capability regression.
+against its bound baseline. Read full completions as well as separate validity,
+refusal, coherence, and correctness scores. Stop on any repetition, garbage
+output, reasoning damage, or capability regression.
 
 ## Fail-closed recovery
 

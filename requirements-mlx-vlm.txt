@@ -1,0 +1,3 @@
+# Multimodal mlx_vlm activation capture (capture_activations_vlm.py / VLM pipeline path)
+-r requirements-mlx-lm.txt
+mlx-vlm

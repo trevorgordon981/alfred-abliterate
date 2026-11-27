@@ -3,75 +3,170 @@
 Compute the refusal direction from captured activations.
 
 Given two .npz files (refusal-triggering prompt activations and benign-prompt
-activations), compute the per-layer mean-difference direction:
+activations), validate their numeric arrays and provenance metadata strictly
+with ``allow_pickle=False``, then compute the per-layer mean-difference direction:
 
     direction[L] = normalize(mean(refusal_acts[:, L, :]) - mean(benign_acts[:, L, :]))
 
-Saves: refusal_direction.npz with arrays:
-  - directions:    [num_layers, hidden_dim]  (unit vectors)
-  - magnitudes:    [num_layers]              (raw pre-normalization L2 norms)
-  - best_layers:   [k] indices sorted by magnitude desc
+Saves: refusal_direction.npz (plus a .provenance.json sidecar) with arrays:
+  - directions:    [num_layers, hidden_dim]  (float32 unit vectors)
+  - magnitudes:    [num_layers]              (float32 raw pre-normalization L2 norms)
+  - best_layers:   [k] int64 indices sorted by magnitude desc
+  - metadata_json: UTF-8 JSON provenance scalar (no pickle required)
 
-Also prints a table of per-layer magnitudes so you can pick which layers to
-project. Typically middle-late layers (30-70% depth) have the strongest
-refusal signal.
+Publishes the output file atomically ONLY after all shape, finiteness,
+provenance, and non-degeneracy checks pass.
 
 Usage:
-  python compute_direction.py \
-    --refusal acts_refusal.npz \
-    --benign acts_benign.npz \
-    --out refusal_direction.npz \
+  python compute_direction.py \\
+    --refusal acts_refusal.npz \\
+    --benign acts_benign.npz \\
+    --out refusal_direction.npz \\
     --top-k 10
 """
 
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
+import sys
 
 import numpy as np
 
+from artifact_contract import (
+    ArtifactValidationError,
+    compute_direction_arrays,
+    load_activation_artifact,
+    save_direction_artifact,
+    sha256_file,
+    validate_activation_pair,
+)
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+
+def compute_and_publish_direction(
+    refusal_path: str | Path,
+    benign_path: str | Path,
+    out_path: str | Path,
+    *,
+    top_k: int = 10,
+    strict_layer_check: bool = False,
+) -> dict:
+    """Validate inputs, compute direction arrays, and atomically publish artifacts."""
+    ref_path = Path(refusal_path)
+    ben_path = Path(benign_path)
+
+    ref_acts, ref_meta = load_activation_artifact(ref_path, require_provenance=True)
+    ben_acts, ben_meta = load_activation_artifact(ben_path, require_provenance=True)
+    validate_activation_pair(
+        ref_acts, ref_meta, ben_acts, ben_meta, require_provenance=True
+    )
+
+    computed = compute_direction_arrays(ref_acts, ben_acts, top_k=top_k)
+    warnings = computed["warnings"]
+    if strict_layer_check and any(
+        w.startswith(("layer_0_dominated", "final_layer_dominated")) for w in warnings
+    ):
+        raise ArtifactValidationError(
+            "strict layer check rejected boundary-dominated direction: " + "; ".join(warnings)
+        )
+
+    assert ref_meta is not None and ben_meta is not None
+    provenance = {
+        "model_id": ref_meta["model_id"],
+        "model_revision": ref_meta["model_revision"],
+        "config_sha256": ref_meta.get("config_sha256"),
+        "model_type": ref_meta.get("model_type"),
+        "chat_template_sha256": ref_meta["chat_template_sha256"],
+        "prompt_format": ref_meta["prompt_format"],
+        "capture_settings": ref_meta.get("capture_settings"),
+        "top_k": int(computed["best_layers"].shape[0]),
+        "warnings": warnings,
+        "refusal_artifact": {
+            "filename": ref_path.name,
+            "sha256": sha256_file(ref_path),
+            "prompts_sha256": ref_meta["prompts_sha256"],
+            "sample_count": int(ref_acts.shape[0]),
+            "activations_sha256": ref_meta.get("activations_sha256"),
+        },
+        "benign_artifact": {
+            "filename": ben_path.name,
+            "sha256": sha256_file(ben_path),
+            "prompts_sha256": ben_meta["prompts_sha256"],
+            "sample_count": int(ben_acts.shape[0]),
+            "activations_sha256": ben_meta.get("activations_sha256"),
+        },
+    }
+
+    published_meta = save_direction_artifact(
+        out_path,
+        directions=computed["directions"],
+        magnitudes=computed["magnitudes"],
+        best_layers=computed["best_layers"],
+        provenance=provenance,
+    )
+    return {
+        **computed,
+        "provenance": published_meta,
+    }
+
+
+def format_depth_pct(layer_idx: int, total_layers: int) -> float:
+    """Return depth percentage safely, including single-layer models."""
+    if total_layers <= 1:
+        return 0.0
+    return 100.0 * int(layer_idx) / (total_layers - 1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("--refusal", required=True, help="Activations .npz from refusal prompts")
     p.add_argument("--benign", required=True, help="Activations .npz from benign prompts")
     p.add_argument("--out", required=True, help="Output .npz path")
-    p.add_argument("--top-k", type=int, default=10, help="Print top-K layers by magnitude")
-    args = p.parse_args()
+    p.add_argument("--top-k", type=int, default=10, help="Print/save top-K layers by magnitude")
+    p.add_argument(
+        "--strict-layer-check",
+        action="store_true",
+        help="Fail if strongest magnitude is at layer 0 or final layer (for >=3 layers)",
+    )
+    args = p.parse_args(argv)
 
-    ref = np.load(args.refusal, allow_pickle=True)["activations"]   # [N_r, L, D]
-    ben = np.load(args.benign, allow_pickle=True)["activations"]    # [N_b, L, D]
+    try:
+        result = compute_and_publish_direction(
+            args.refusal,
+            args.benign,
+            args.out,
+            top_k=args.top_k,
+            strict_layer_check=args.strict_layer_check,
+        )
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
-    if ref.shape[1:] != ben.shape[1:]:
-        raise SystemExit(f"Shape mismatch: refusal {ref.shape} vs benign {ben.shape}")
-
-    mean_ref = ref.mean(axis=0)   # [L, D]
-    mean_ben = ben.mean(axis=0)   # [L, D]
-    diff = mean_ref - mean_ben    # [L, D]
-
-    magnitudes = np.linalg.norm(diff, axis=1)  # [L]
-    # Normalize per-layer (avoid div-by-zero on pathological layers)
-    normed = diff / np.clip(magnitudes[:, None], 1e-8, None)
-
-    order = np.argsort(-magnitudes)  # largest first
-    best = order[: args.top_k]
+    magnitudes = result["magnitudes"]
+    order = result["order"]
+    best = result["best_layers"]
+    directions = result["directions"]
+    n_layers = len(magnitudes)
 
     print("Per-layer refusal-direction magnitudes:")
-    print(f"  total layers: {len(magnitudes)}")
+    print(f"  total layers: {n_layers}")
     print(f"  max:  layer {int(order[0])} mag={magnitudes[order[0]]:.3f}")
     print(f"  min:  layer {int(order[-1])} mag={magnitudes[order[-1]]:.3f}")
     print(f"  median: {float(np.median(magnitudes)):.3f}")
-    print(f"\nTop {args.top_k} layers by magnitude:")
+    print(f"\nTop {len(best)} layers by magnitude:")
     for idx in best:
-        depth_pct = 100 * int(idx) / (len(magnitudes) - 1)
+        depth_pct = format_depth_pct(int(idx), n_layers)
         print(f"  layer {int(idx):3d}  ({depth_pct:5.1f}%)  mag={magnitudes[idx]:.3f}")
 
-    np.savez_compressed(
-        args.out,
-        directions=normed.astype(np.float32),
-        magnitudes=magnitudes.astype(np.float32),
-        best_layers=best.astype(np.int64),
-    )
-    print(f"\nSaved {normed.shape[0]} layer directions (dim={normed.shape[1]}) to {args.out}")
+    for warning in result["warnings"]:
+        print(f"WARNING: {warning}", file=sys.stderr)
+
+    print(f"\nSaved {directions.shape[0]} layer directions (dim={directions.shape[1]}) to {args.out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

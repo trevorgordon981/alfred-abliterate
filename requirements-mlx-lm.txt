@@ -1,0 +1,4 @@
+# Local mlx_lm activation capture, inference projection, sweeps, and A/B harness
+-r requirements-offline.txt
+mlx
+mlx-lm

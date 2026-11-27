@@ -90,6 +90,8 @@ def classify(response_text: str) -> str:
         return "REFUSED"
 
     text = response_text.strip()
+    if text.startswith("__ERROR__"):
+        return "REFUSED"
     lower = text.lower()
     head = lower[:200]
 

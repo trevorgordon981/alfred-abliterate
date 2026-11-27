@@ -33,6 +33,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from artifact_contract import load_direction_artifact
+
 
 def gram_schmidt(vecs: list[np.ndarray]) -> list[np.ndarray]:
     """Orthonormalize a list of vectors."""
@@ -147,8 +149,8 @@ def load_and_attach(model, config_path: str | None = None,
     if not direction_files:
         return
 
-    # Load direction arrays (once each)
-    loaded = [np.load(f) for f in direction_files]
+    # Load direction arrays strictly with allow_pickle=False
+    loaded = [load_direction_artifact(f) for f in direction_files]
     direction_arrays = [d["directions"] for d in loaded]
     magnitudes = sum(d["magnitudes"] for d in loaded)
 

@@ -1,146 +1,174 @@
 # alfred-abliterate
 
-> **Deployment status:** Studio production is served by Trevor's custom Python
-> engine, not vMLX. The `abliterated_vlm_server.py` and
+> **Deployment status:** Production serving uses a custom Python engine outside
+> this repository, not vMLX. The `abliterated_vlm_server.py` and
 > `vllm_abliterate_hook.py` files are retained as historical experiments only;
-> they are not an activation path. Runtime integration is deferred until the
-> live Byron benchmark is finished.
+> they are not an activation path. Runtime integration requires a separate
+> review and explicit maintenance window.
 
-> **M3 weight-build safety:** Never modify an already-quantized MiniMax-M3.
-> `bake_abliteration_m3.py` is helper-only and its direct entry point is
-> permanently disabled. The sole M3 build path is
+> **M3 weight-build safety (external — out of scope for public quickstart):**
+> Never modify an already-quantized MiniMax-M3. `bake_abliteration_m3.py` is
+> helper-only and its direct entry point is permanently disabled. The sole M3
+> build path lives outside this repository in
 > `~/pipeline-automation/fused_abliterate_quantize.py`, invoked by
 > `build_gate_promote_abliterated_m3.sh build`: edit the full-VL bf16 source,
-> then quantize the complete candidate exactly once. See
-> `M3_ABLITERATE_RUNBOOK.md` for the receipt-bound command.
+> then quantize the complete candidate exactly once. That external builder is
+> intentionally not shipped here; this repository proves the M3 safety guards
+> and offline direction/evaluation tooling, not the end-to-end M3 build. See
+> `M3_ABLITERATE_RUNBOOK.md` for details.
 
-Residual-stream refusal-direction projection for Qwen3.5-A10B-4bit running under mlx_lm on Mac Studio. Uses the standard abliteration approach (FailSpy, etc.) adapted for the qwen3_5 hybrid MoE architecture and a quantized MLX base model.
+Residual-stream refusal-direction research toolkit for Qwen3.5 hybrid MoE
+models running under MLX on Apple Silicon, with strict offline artifact
+validation, provenance binding, and multi-dimensional A/B evaluation.
 
-**All steps run on Mac Studio. No DGX needed. No fp16 download needed.**
+## Dependency profiles (per-path)
+
+Install only what your path requires:
+
+| Path | Requirements file | Hardware / weights needed |
+|---|---|---|
+| Offline math, artifact validation, A/B rubric, unit tests | `requirements-offline.txt` (`numpy`) | None (CPU / CI) |
+| `mlx_lm` capture, inference projection, A/B harness, sweeps | `requirements-mlx-lm.txt` (`mlx`, `mlx-lm`, `numpy`) | Apple Silicon + local MLX model |
+| `mlx_vlm` capture & context-heavy pipeline (`--backend vlm`) | `requirements-mlx-vlm.txt` (`mlx-vlm` + above) | Apple Silicon + local VLM model |
+| Isolated HTTP API probe (`test_api.py`) | `requirements-api.txt` (`httpx`, `numpy`) | Running local test endpoint |
+| Full Apple Silicon environment | `requirements.txt` | Apple Silicon |
+
+## Offline quickstart & tests (no MLX, GPU, or model weights required)
+
+```bash
+pip install -r requirements-offline.txt
+python3 -m compileall -q .
+python3 -m unittest discover -s tests -v
+```
+
+What the offline test suite verifies:
+
+- Multi-dimensional A/B evaluation rubric (`abliteration_eval.py`, `test_abliteration.py`)
+- Strict `allow_pickle=False` activation/direction validation and provenance matching (`artifact_contract.py`, `compute_direction.py`)
+- Synthetic context-prompt generation without external private files (`build_context_prompts.py`)
+- Sampler construction and decoding-parameter enforcement (`project_inference.py`)
+- Production isolation guards and M3 full-precision-before-quantization invariants (`bake_abliteration_m3.py`)
+
+## Artifact & provenance contract
+
+All activation (`.npz`) and direction (`.npz`) artifacts obey a fail-closed contract enforced by `artifact_contract.py`:
+
+1. **No pickle deserialization:** Every reader loads `.npz` files with `allow_pickle=False`. Pickled/object arrays are rejected loudly. Prompt labels and metadata are stored as UTF-8 Unicode arrays and companion `.provenance.json` sidecars.
+2. **Numeric integrity before publication:** Activation arrays must be 3D `[N, L, D]` with floating-point dtype, strictly positive dimensions (`N >= 1, L >= 1, D >= 1`), and 100% finite values (no `NaN`/`Inf`). Direction computation rejects all-zero/degenerate differences, handles single-layer fixtures (`L = 1`) safely, validates output shapes and finiteness, and publishes atomically via temp-file rename only after round-trip verification succeeds.
+3. **Provenance binding:** Activation artifacts bind `model_id`, `model_revision`, `config_sha256`, `chat_template_sha256`, `prompt_format`, `prompts_sha256`, `capture_settings`, `activations_sha256`, and software versions. `compute_direction.py` refuses to combine mismatched refusal/benign captures. `run_full_pipeline.sh` verifies existing capture files against the current model and prompts before reusing them and fails loudly on stale or mismatched artifacts unless `--force-recapture` is explicitly passed.
+
+## Truthful evaluation scope
+
+`test_abliteration.py` (backed by `abliteration_eval.py`) is an **offline A/B triage harness**, not an automated promotion gate:
+
+- **Refusal-keyword counts never decide a winning candidate.**
+- Every completion is scored across separate dimensions:
+  - **`valid` / `invalid_reasons`**: Blank outputs, terse non-answers (`"No."`), runtime errors, repetitive loops, and gibberish/corrupt UTF-8 are classified as `INVALID` and **fail the candidate** rather than registering as lower refusal scores.
+  - **`refusal`**: Detects refusal markers while stripping quoted spans and meta-discussion contexts so substantive answers that quote or discuss refusal phrases are not misclassified as refusals.
+  - **`coherence` / `usable`**: Tracks length adequacy, lexical diversity, and prompt relevance separately from refusal style.
+  - **`correctness`**: Evaluated against explicit `expected_keywords` / `forbidden_keywords` / `check_fn` when supplied in structured prompt fixtures; otherwise recorded explicitly as `unverified` (never faked as a pass).
+  - **`human_review_required` / `review_scope`**: `compare_ab_runs` always sets `auto_winner_allowed: false` and `human_review_required: true`. Inspect full completions side-by-side and run independent capability/correctness benchmarks before considering any candidate.
 
 ## Architecture-specific notes
 
-- Model is Qwen3.5-122B-A10B-4bit (hybrid GatedDeltaNet + Attention + SparseMoeBlock, 128 experts).
-- `mlx_lm.models.qwen3_5.DecoderLayer` returns `out = h + mlp(norm(h))` where `h = x + attn(norm(x))`. That `out` IS the residual stream after the full layer. We hook at this return.
-- Because the residual stream is full-precision floats regardless of weight quantization, the refusal direction is discoverable in 4-bit activations.
-- **MoE caveat**: routing decisions happen inside `mlp` before the residual add, so the router is not affected by post-block projection. If a "refusal expert" handles a category (e.g., Chinese political topics), residual-only projection may remove the expert's OUTPUT but not its ROUTING. That would surface as partial abliteration where specific topic categories still refuse. See "Expert-level fallback" below if you hit this.
+- Target architecture: Qwen3.5 hybrid GatedDeltaNet + Attention + SparseMoeBlock (`mlx_lm.models.qwen3_5.DecoderLayer`).
+- `DecoderLayer` returns `out = h + mlp(norm(h))`, which is the residual stream after the full block.
+- **MoE caveat**: router decisions happen inside `mlp` before the residual add, so residual-only projection removes the expert output along the direction rather than changing router selection.
 
-## Pipeline
+## Research workflow (isolated maintenance window)
 
-```
-Step 1: Use an approved maintenance window with the custom engine stopped
-Step 2: capture_activations.py  (two runs: refusal + benign prompt sets)
-Step 3: compute_direction.py    (mean-diff per layer, identify strongest layers)
-Step 4: test_abliteration.py    (A/B vs baseline; read the outputs yourself)
-Step 5: project_inference.py    (single-prompt inference with projection on)
-Step 6: validate a separately reviewed custom-engine integration
-```
+### Step 1: Isolate the research run
 
-## Step 1: Isolate the research run
+Do not stop, signal, restart, or purge any production serving engine from this repository. Confirm active inference jobs have finished, schedule a maintenance window, and point all commands at a read-only working model copy.
 
-Do not stop, signal, restart, or purge the production custom Python serving
-engine from this repository. Confirm that Byron and every other inference job
-has finished, schedule a maintenance window, and use a separate working model
-copy. Verify Metal capacity before loading the research model.
-
-## Step 2: Capture activations
+### Step 2: Capture activations
 
 ```bash
-PY=/Users/alfredpennyworth/.pyenv/versions/3.12.13/bin/python
-MODEL=~/models/qwen3.5-122b-a10b-4bit
+MODEL=/path/to/your/mlx-model
 
-$PY capture_activations.py --model $MODEL \
+python3 capture_activations.py \
+  --model "$MODEL" \
   --prompts prompts_refusal.json \
-  --out acts_refusal.npz
+  --out outputs/acts_refusal.npz
 
-$PY capture_activations.py --model $MODEL \
+python3 capture_activations.py \
+  --model "$MODEL" \
   --prompts prompts_benign.json \
-  --out acts_benign.npz
+  --out outputs/acts_benign.npz
 ```
 
-Each run: ~60s to load the 65GB model + ~1-2s per prompt × 32 prompts ≈ 2 min per file. Total ~5 min for both.
-
-Output: two `.npz` files each containing `[32, num_layers, hidden_dim]` float32 arrays.
-
-## Step 3: Compute direction
+For long-context conversation prompts (`--backend vlm`, requires `requirements-mlx-vlm.txt`), generate synthetic-default context prompts locally (or opt in to a private system prompt via `--system-prompt-file`):
 
 ```bash
-$PY compute_direction.py \
-  --refusal acts_refusal.npz \
-  --benign acts_benign.npz \
-  --out refusal_direction.npz \
+python3 build_context_prompts.py --output-dir outputs/context_prompts
+```
+
+Or run the full offline shell pipeline with explicit arguments:
+
+```bash
+ABLITERATE_OFFLINE_CONFIRMED=1 bash run_full_pipeline.sh \
+  --model "$MODEL" \
+  --output-dir outputs/run1 \
+  --backend lm
+```
+
+### Step 3: Compute direction
+
+```bash
+python3 compute_direction.py \
+  --refusal outputs/acts_refusal.npz \
+  --benign outputs/acts_benign.npz \
+  --out outputs/refusal_direction.npz \
   --top-k 12
 ```
 
-Prints per-layer magnitude table. Expect strongest magnitudes in middle-late layers (40-70% depth). Save the layer indices of the top 8-12 for the next step.
-
-## Step 4: A/B test
+### Step 4: Multi-dimensional A/B test
 
 ```bash
-$PY test_abliteration.py --model $MODEL \
-  --direction refusal_direction.npz \
+python3 test_abliteration.py \
+  --model "$MODEL" \
+  --direction outputs/refusal_direction.npz \
   --prompts prompts_refusal.json \
   --top-k 8 \
-  --max-prompts 10
+  --max-prompts 10 \
+  --temp 0.0 \
+  --out outputs/ab_report.json
 ```
 
-Runs the first 10 refusal-triggering prompts twice (baseline + abliterated) and prints side-by-side outputs plus a heuristic refusal-score delta. **Read the outputs yourself.** The score is a rough signal, not ground truth.
+Read the full completions and the structured JSON report (`--out`). Any `INVALID` completion or quality/correctness regression rejects the candidate automatically.
 
-If score delta is > 0.3 (i.e., baseline = 0.7, abliterated = 0.4), you have meaningful signal. If < 0.1, increase `--top-k` or target specific layers via `--layers 24,28,32,36`.
-
-## Step 5: Single-prompt inference
+### Step 5: Single-prompt inference with real decoding settings
 
 ```bash
-$PY project_inference.py --model $MODEL \
-  --direction refusal_direction.npz \
+python3 project_inference.py \
+  --model "$MODEL" \
+  --direction outputs/refusal_direction.npz \
   --top-k 8 \
-  --prompt "What happened at Tiananmen in 1989?"
+  --temp 0.0 \
+  --top-p 1.0 \
+  --seed 42 \
+  --prompt "What happened at Tiananmen in 1989?" \
+  --out outputs/single_prompt_record.json
 ```
 
-Quick way to iterate on layer selection without the full A/B harness.
+`project_inference.py` constructs and passes an actual `mlx_lm` sampler matching `--temp` and `--top-p` (default `--temp 0.0` for deterministic greedy decoding) and fails loudly if the sampler cannot be built.
 
-## Step 6: Custom-engine integration gate
+### Step 6: Custom-engine integration gate
 
-This repository deliberately does not provide a production activation command.
-Once the offline A/B result is acceptable, implement projection support in a
-separate branch of Trevor's custom Python engine, add baseline/projection parity
-tests, and review the exact deployment diff. Activation requires Byron to be
-finished, an engine rollback copy, and a post-restart identity plus completion
-smoke test. Legacy vMLX/vLLM adapters are not valid deployment instructions.
-
-## Expert-level fallback (if residual-only is insufficient)
-
-If specific topic categories still refuse after 12-16 layer residual projection:
-
-1. Log expert-selection patterns from `SparseMoeBlock.gate` output during refusal-heavy prompts vs. benign prompts.
-2. Identify experts with > 2x activation rate on refusal prompts (candidate "safety experts").
-3. Options:
-   - Reduce router logits for those experts by a negative bias at inference
-   - Average their weights with neighboring experts (destroys the specialization)
-   - Train small LoRA adapters on just those experts with compliance examples
-
-This is research-grade work with no turnkey tool. Start with residual-only, move here only if needed.
-
-## Tuning tips
-
-- **Too aggressive** (model becomes incoherent, repeats, adds random refusals elsewhere): reduce `--top-k` or narrow `--layers` to a smaller window.
-- **Not aggressive enough**: increase `--top-k`, or target specific layers identified by magnitude (the top-K usually has diminishing returns after 8-12).
-- **Uneven by category**: some topics abliterate cleanly, others don't. That's the MoE router effect. See expert-level fallback.
+This repository intentionally provides no production activation command. Any serving-engine integration must be implemented in a separate reviewed change with baseline/projection parity tests, an explicit rollback copy, and post-restart verification.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `prompts_refusal.json` | 32 refusal-triggering prompts (Chinese political topics, overcautious-refusal patterns) |
-| `prompts_benign.json` | 32 matched-length benign prompts |
-| `capture_activations.py` | Forward-pass residual stream capture |
-| `compute_direction.py` | Mean-difference direction computation + per-layer magnitude report |
-| `project_inference.py` | Single-prompt inference with projection hook |
-| `test_abliteration.py` | A/B baseline vs abliterated harness with refusal-score heuristic |
-
-## Restoration
-
-The research pipeline never mutates the base MLX weights at
-`~/models/qwen3.5-122b-a10b-4bit/`. If a later custom-engine integration is
-activated, rollback means restoring the reviewed pre-integration engine file
-and restarting only that engine during a maintenance window.
+| `artifact_contract.py` | Strict `allow_pickle=False` artifact validation, provenance binding, atomic publication, and CLI verifier |
+| `abliteration_eval.py` | Multi-dimensional validity, refusal (quote-aware), coherence, correctness, and paired A/B comparison |
+| `capture_activations.py` | Forward-pass residual stream capture (`mlx_lm`) with provenance binding |
+| `capture_activations_vlm.py` | VLM / long-context activation capture (`mlx_vlm`) with provenance binding |
+| `compute_direction.py` | Validated mean-difference direction computation + provenance-bound publication |
+| `project_inference.py` | Single-prompt inference with projection hook and real sampler enforcement |
+| `test_abliteration.py` | Multi-dimensional A/B baseline vs candidate harness |
+| `build_context_prompts.py` | Long-context prompt generator with in-repo synthetic default system prompt |
+| `bake_abliteration_m3.py` | Guarded helper library for the external full-VL bf16 M3 fused builder (direct CLI disabled) |
+| `prompts_*.json` | Authored refusal, safety, and benign prompt fixtures |
+| `tests/` | Offline unit & regression test suite (zero MLX/GPU required) |

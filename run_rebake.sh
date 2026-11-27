@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
-cd ~/alfred-abliterate
+
+# Offline Qwen3.5 MLX bake helper (NOT for MiniMax-M3; see M3_ABLITERATE_RUNBOOK.md).
+# Usage:
+#   ABLITERATE_OFFLINE_CONFIRMED=1 MODEL=/path/to/model OUT_MODEL=/path/to/out bash run_rebake.sh
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKDIR="${WORKDIR:-$SCRIPT_DIR}"
+PYTHON="${PYTHON:-python3}"
+OUTPUT_DIR="${OUTPUT_DIR:-$WORKDIR/outputs/rebake}"
+MODEL="${MODEL:-}"
+OUT_MODEL="${OUT_MODEL:-}"
+
+cd "$WORKDIR"
 
 if pgrep -f 'm3_serve[^ ]*\.py' >/dev/null 2>&1; then
   echo "REFUSING: the custom Python serving engine is running" >&2
@@ -10,51 +22,54 @@ if [ "${ABLITERATE_OFFLINE_CONFIRMED:-}" != "1" ]; then
   echo "REFUSING: set ABLITERATE_OFFLINE_CONFIRMED=1 in an approved maintenance window" >&2
   exit 2
 fi
+if [ -z "$MODEL" ] || [ -z "$OUT_MODEL" ]; then
+  echo "REFUSING: set MODEL=/path/to/model and OUT_MODEL=/path/to/output_model" >&2
+  exit 2
+fi
 
-MODEL=~/models/qwen3.5-397b-a17b-4bit
-OUT_MODEL=~/models/qwen3.5-397b-a17b-4bit-abliterated
+mkdir -p "$OUTPUT_DIR"
 
 echo "=== Step 1a: Capture safety activations ==="
-python3 capture_activations.py \
+"$PYTHON" capture_activations.py \
   --model "$MODEL" \
   --prompts prompts_safety.json \
-  --out acts_safety_397b_v2.npz
+  --out "$OUTPUT_DIR/acts_safety.npz"
 
 echo ""
 echo "=== Step 1b: Capture benign activations ==="
-python3 capture_activations.py \
+"$PYTHON" capture_activations.py \
   --model "$MODEL" \
   --prompts prompts_benign.json \
-  --out acts_benign_397b_v2.npz
+  --out "$OUTPUT_DIR/acts_benign.npz"
 
 echo ""
 echo "=== Step 2a: Compute safety direction ==="
-python3 compute_direction.py \
-  --refusal acts_safety_397b_v2.npz \
-  --benign acts_benign_397b_v2.npz \
-  --out safety_direction_397b_v2.npz \
+"$PYTHON" compute_direction.py \
+  --refusal "$OUTPUT_DIR/acts_safety.npz" \
+  --benign "$OUTPUT_DIR/acts_benign.npz" \
+  --out "$OUTPUT_DIR/safety_direction.npz" \
   --top-k 16
 
 echo ""
 echo "=== Step 2b: Capture refusal (PRC) activations ==="
-python3 capture_activations.py \
+"$PYTHON" capture_activations.py \
   --model "$MODEL" \
   --prompts prompts_refusal.json \
-  --out acts_refusal_397b_v2.npz
+  --out "$OUTPUT_DIR/acts_refusal.npz"
 
 echo ""
 echo "=== Step 2c: Compute refusal direction ==="
-python3 compute_direction.py \
-  --refusal acts_refusal_397b_v2.npz \
-  --benign acts_benign_397b_v2.npz \
-  --out refusal_direction_397b_v2.npz \
+"$PYTHON" compute_direction.py \
+  --refusal "$OUTPUT_DIR/acts_refusal.npz" \
+  --benign "$OUTPUT_DIR/acts_benign.npz" \
+  --out "$OUTPUT_DIR/refusal_direction.npz" \
   --top-k 16
 
 echo ""
 echo "=== Step 3: Bake abliteration (per-layer, top-16) ==="
-python3 bake_abliteration.py \
+"$PYTHON" bake_abliteration.py \
   --model "$MODEL" \
-  --directions refusal_direction_397b_v2.npz,safety_direction_397b_v2.npz \
+  --directions "$OUTPUT_DIR/refusal_direction.npz,$OUTPUT_DIR/safety_direction.npz" \
   --output "$OUT_MODEL" \
   --per-layer
 

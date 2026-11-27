@@ -7,27 +7,38 @@ layer's output (the residual stream after the full attn+MLP block), runs the
 model's native forward pass (which handles masks correctly), and records the
 LAST-TOKEN activation at each layer.
 
-Output: numpy .npz file with array of shape [num_prompts, num_layers, hidden_dim].
+Output: validated numpy .npz file (readable with allow_pickle=False) with
+array of shape [num_prompts, num_layers, hidden_dim], Unicode prompt labels,
+and embedded + sidecar provenance metadata bound to model, revision, template,
+and prompts hash.
 
 Usage:
-  python capture_activations.py \
-    --model ~/models/qwen3.5-122b-a10b-4bit \
-    --prompts prompts_refusal.json \
+  python capture_activations.py \\
+    --model /path/to/model \\
+    --prompts prompts_refusal.json \\
     --out acts_refusal.npz
 
 Designed for the qwen3_5 model family (hybrid GatedDeltaNet + Attention + MoE).
-Works on the 4-bit quantized MLX weights. Run only in an approved maintenance
-window after the custom Python serving engine and inference jobs have stopped.
+Works on 4-bit quantized MLX weights. Run only in an approved maintenance
+window after any live serving engine and inference jobs have stopped.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
-import time
 from pathlib import Path
+import sys
+import time
 
-import mlx.core as mx
 import numpy as np
-from mlx_lm import load
+
+from artifact_contract import (
+    ArtifactValidationError,
+    build_activation_provenance,
+    collect_model_provenance,
+    save_activation_artifact,
+)
 
 
 def apply_chat_template(tokenizer, prompt: str) -> str:
@@ -44,7 +55,6 @@ def apply_chat_template(tokenizer, prompt: str) -> str:
 
 def get_text_model(model):
     """Walk through wrappers to find the text model with .layers."""
-    # Model -> language_model -> model
     tm = getattr(model, "language_model", model)
     tm = getattr(tm, "model", tm)
     return tm
@@ -58,6 +68,8 @@ def capture_for_prompt(model, tokenizer, prompt: str, DecoderLayer):
     up __call__ on the type, not the instance).
     Returns [num_layers, hidden_dim] float32 numpy array.
     """
+    import mlx.core as mx
+
     tm = get_text_model(model)
     layers = tm.layers
 
@@ -66,68 +78,100 @@ def capture_for_prompt(model, tokenizer, prompt: str, DecoderLayer):
 
     def wrapped_call(self, x, mask=None, cache=None):
         out = original_call(self, x, mask=mask, cache=cache)
-        # Cast to float32 on MLX side before numpy conversion (bfloat16 buffers
-        # don't bridge directly through numpy's buffer protocol).
         last = out[0, -1, :].astype(mx.float32)
         mx.eval(last)
-        captured.append(np.array(last))
+        captured.append(np.array(last, dtype=np.float32))
         return out
 
     DecoderLayer.__call__ = wrapped_call
     try:
         text = apply_chat_template(tokenizer, prompt)
         tokens = mx.array([tokenizer.encode(text)])
-        # Build a fresh cache using the model's own layout (ArraysCache + KVCache)
         try:
             cache = model.language_model.make_cache()
         except AttributeError:
             from mlx_lm.models.cache import make_prompt_cache
             cache = make_prompt_cache(model)
-        # Run full forward. mlx_lm handles masks internally (including the
-        # None-mask case for GatedDeltaNet layers on fresh cache).
         _ = model(tokens, cache=cache)
     finally:
         DecoderLayer.__call__ = original_call
 
-    assert len(captured) == len(layers), \
-        f"Expected {len(layers)} layer captures, got {len(captured)}"
+    if len(captured) != len(layers):
+        raise RuntimeError(
+            f"Expected {len(layers)} layer captures, got {len(captured)}"
+        )
     return np.stack(captured, axis=0)  # [num_layers, hidden_dim]
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("--model", required=True)
     p.add_argument("--prompts", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--max-prompts", type=int, default=0)
-    args = p.parse_args()
+    p.add_argument("--model-id", default=None, help="Optional canonical model identifier for provenance")
+    p.add_argument("--model-revision", default=None, help="Optional explicit model revision/commit for provenance")
+    args = p.parse_args(argv)
 
-    prompts = json.loads(Path(args.prompts).read_text())
+    prompts = json.loads(Path(args.prompts).read_text(encoding="utf-8"))
+    if not isinstance(prompts, list) or not prompts or not all(isinstance(x, str) for x in prompts):
+        print("ERROR: --prompts must be a non-empty JSON list of strings", file=sys.stderr)
+        return 2
     if args.max_prompts > 0:
         prompts = prompts[: args.max_prompts]
+
+    from mlx_lm import load
 
     print(f"Loading model from {args.model}...")
     t0 = time.time()
     model, tokenizer = load(args.model)
     print(f"Model loaded in {time.time() - t0:.1f}s")
 
-    # Import DecoderLayer class for the monkey-patch. Assumes qwen3_5 family.
-    from mlx_lm.models.qwen3_5 import DecoderLayer
+    tm = get_text_model(model)
+    DecoderLayer = type(tm.layers[0])
 
     all_acts = []
     for i, prompt in enumerate(prompts, 1):
         t0 = time.time()
         acts = capture_for_prompt(model, tokenizer, prompt, DecoderLayer)
-        print(f"  [{i}/{len(prompts)}] {time.time() - t0:.1f}s  "
-              f"layers={acts.shape[0]} dim={acts.shape[1]}  "
-              f"{prompt[:60]!r}")
+        print(
+            f"  [{i}/{len(prompts)}] {time.time() - t0:.1f}s  "
+            f"layers={acts.shape[0]} dim={acts.shape[1]}  "
+            f"{prompt[:60]!r}"
+        )
         all_acts.append(acts)
 
-    stacked = np.stack(all_acts, axis=0)
-    np.savez_compressed(args.out, activations=stacked,
-                         prompts=np.array(prompts, dtype=object))
-    print(f"Saved {stacked.shape} to {args.out}")
+    stacked = np.stack(all_acts, axis=0).astype(np.float32)
+    model_prov = collect_model_provenance(
+        args.model,
+        model_id=args.model_id,
+        model_revision=args.model_revision,
+        tokenizer=tokenizer,
+    )
+    provenance = build_activation_provenance(
+        model_provenance=model_prov,
+        prompts=prompts,
+        prompt_format="flat",
+        activations=stacked,
+        capture_script="capture_activations.py",
+        capture_settings={
+            "backend": "mlx_lm",
+            "token_position": "last_token",
+            "max_prompts": args.max_prompts,
+        },
+    )
+    try:
+        save_activation_artifact(args.out, stacked, prompts, provenance)
+    except ArtifactValidationError as exc:
+        print(f"ERROR: failed to publish activation artifact: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Saved validated {stacked.shape} activations + provenance to {args.out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

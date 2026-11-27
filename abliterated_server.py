@@ -18,7 +18,7 @@ Any additional flags are passed through to mlx_lm.server unchanged. Env vars:
   ABLITERATE_DIRECTIONS  (comma-separated .npz paths; same as --directions)
   ABLITERATE_TOP_K       (same as --top-k; default 20)
 
-Historical research server only. It is not Trevor's production custom Python
+Historical research server only. It is not the production custom Python
 engine and must not bind the production port. Production integration requires
 a separate, reviewed engine change after all active inference jobs finish.
 """
@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import mlx_lm.server as mlx_server
 
+from artifact_contract import load_direction_artifact
 from project_inference import attach_projection
 
 
@@ -54,9 +55,10 @@ def main():
             "Provide comma-separated .npz paths, e.g. --directions refusal.npz,safety.npz"
         )
 
-    # Load direction arrays
-    direction_arrays = [np.load(f)["directions"] for f in direction_files]
-    magnitudes = sum(np.load(f)["magnitudes"] for f in direction_files)
+    # Load and validate direction arrays strictly with allow_pickle=False
+    loaded = [load_direction_artifact(f) for f in direction_files]
+    direction_arrays = [d["directions"] for d in loaded]
+    magnitudes = sum(d["magnitudes"] for d in loaded)
     order = np.argsort(-magnitudes)
     target_layers = set(order[: ablit_args.top_k].tolist())
     primary = direction_arrays[0]

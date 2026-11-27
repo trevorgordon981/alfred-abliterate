@@ -10,6 +10,7 @@ Applies runtime refusal-direction projection hooks.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import uuid
@@ -21,9 +22,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 import uvicorn
 
-MODEL_PATH = "/home/node2/models/qwen3.5-9b"
-ABLITERATE_CONFIG = "/home/node2/models/abliterate.json"
-PORT = 8082
+from artifact_contract import load_direction_artifact
+
+MODEL_PATH = os.environ.get("TRIAGE_MODEL_PATH", "./models/qwen3.5-9b")
+ABLITERATE_CONFIG = os.environ.get("TRIAGE_ABLITERATE_CONFIG", "./models/abliterate.json")
+PORT = int(os.environ.get("TRIAGE_PORT", "18082"))
 MAX_NEW_TOKENS = 4096
 DEVICE = "cuda"
 
@@ -53,7 +56,7 @@ def attach_abliteration(model, config_path):
     if not direction_files:
         return
 
-    loaded = [np.load(f) for f in direction_files]
+    loaded = [load_direction_artifact(f) for f in direction_files]
     direction_arrays = [d["directions"] for d in loaded]
     magnitudes = sum(d["magnitudes"] for d in loaded)
 

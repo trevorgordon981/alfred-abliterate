@@ -38,6 +38,9 @@ import numpy as np
 from mlx_lm import load
 
 
+from artifact_contract import load_direction_artifact
+
+
 def gram_schmidt(vecs):
     """Orthonormalize a list of numpy vectors; drop near-zero results."""
     out = []
@@ -141,7 +144,7 @@ def main():
     args = p.parse_args()
 
     direction_files = [f.strip() for f in args.directions.split(",") if f.strip()]
-    direction_arrays = [np.load(f) for f in direction_files]
+    direction_arrays = [load_direction_artifact(f) for f in direction_files]
 
     # Pick the direction to use as the global basis vector per file.
     # Late layers encode response-formation signal; using layer N-1 breaks the

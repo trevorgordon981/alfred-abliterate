@@ -15,6 +15,8 @@ import mlx.core as mx
 import numpy as np
 import mlx_vlm.server as vlm_server
 
+from artifact_contract import load_direction_artifact
+
 
 def apply_abliteration(model):
     """Apply abliteration by patching the Model's layer loop directly."""
@@ -30,10 +32,10 @@ def apply_abliteration(model):
         if not direction_files:
             return
 
-        # Load all direction files
+        # Load all direction files strictly with allow_pickle=False
         all_dirs = {}  # layer_idx -> list of mx direction arrays
         for fpath in direction_files:
-            npz = np.load(fpath)
+            npz = load_direction_artifact(fpath)
             dirs = npz["directions"]
             mags = npz["magnitudes"]
             order = np.argsort(-mags)

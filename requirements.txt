@@ -1,4 +1,8 @@
-mlx
-mlx-lm
-numpy
+# Full MLX research environment (Apple Silicon).
+# For narrower per-path installs, see:
+#   - requirements-offline.txt  (offline direction math, validation, rubric, tests)
+#   - requirements-mlx-lm.txt   (mlx_lm capture, inference projection, A/B harness)
+#   - requirements-mlx-vlm.txt  (mlx_vlm capture / context-heavy pipeline)
+#   - requirements-api.txt      (HTTP API probe helper)
+-r requirements-mlx-vlm.txt
 httpx

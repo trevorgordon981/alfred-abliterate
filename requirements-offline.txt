@@ -1,0 +1,3 @@
+# Core offline validation, direction computation, A/B evaluation rubric, and unit tests
+# (no MLX, GPU, or model weights required).
+numpy>=1.26
