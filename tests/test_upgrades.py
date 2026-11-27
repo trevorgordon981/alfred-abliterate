@@ -1,10 +1,11 @@
-"""Offline regression tests covering ABL-01 through ABL-07 using synthetic NumPy fixtures.
+"""Offline regression tests covering ABL-01 through ABL-08 using synthetic NumPy fixtures.
 
 Zero MLX, GPU, endpoint, or external model/home files required.
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import importlib
 import json
 import os
@@ -13,6 +14,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest import mock
@@ -1403,6 +1406,382 @@ class ABL07RemoteRevisionLoaderBindingTests(unittest.TestCase):
                 self.assertEqual(2, rc_fail)
             finally:
                 sys.modules.pop("bake_abliteration", None)
+
+
+class ABL08ConcurrentPublishAndRollbackGuardTests(unittest.TestCase):
+    """ABL-08: Same-path publishes/repairs serialize under per-target lock and rollback never clobbers newer commits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.model_dir = _make_fake_model_dir(self.root / "model", num_layers=2, hidden_size=4)
+        (self.model_dir / "model.safetensors").write_bytes(b"synthetic weight payload abl08")
+        self.prompts = ["prompt alpha", "prompt beta"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _spawn_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pp if existing_pp else "")
+        return env
+
+    def test_same_path_threaded_writers_serialize_and_prevent_older_rollback_over_newer_commit(self):
+        target = self.root / "threaded_acts.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.0
+        arr_v2 = np.ones((2, 2, 4), dtype=np.float32) * 2.0
+        arr_v3 = np.ones((2, 2, 4), dtype=np.float32) * 3.0
+
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+        loaded_v1, _ = ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=True)
+        np.testing.assert_allclose(loaded_v1, arr_v1)
+
+        writer_a_at_mirror = threading.Event()
+        release_writer_a = threading.Event()
+        writer_b_done = threading.Event()
+        writer_a_tid_box: list[int] = []
+        writer_a_err: list[BaseException] = []
+        writer_b_err: list[BaseException] = []
+
+        real_replace = os.replace
+
+        def hook_replace(src, dst):
+            if (
+                Path(dst) == sidecar
+                and writer_a_tid_box
+                and threading.get_ident() == writer_a_tid_box[0]
+            ):
+                writer_a_at_mirror.set()
+                self.assertTrue(release_writer_a.wait(timeout=5.0), "timed out waiting to release Writer A")
+                raise OSError("synthetic mirror I/O failure for Writer A")
+            return real_replace(src, dst)
+
+        def run_writer_a() -> None:
+            writer_a_tid_box.append(threading.get_ident())
+            try:
+                _save_valid_acts(target, self.model_dir, self.prompts, arr_v2)
+            except BaseException as exc:  # noqa: BLE001
+                writer_a_err.append(exc)
+
+        def run_writer_b() -> None:
+            try:
+                # Pass an alternate equivalent spelling of the exact same target path.
+                alt_target = target.parent / "." / target.name
+                _save_valid_acts(alt_target, self.model_dir, self.prompts, arr_v3)
+            except BaseException as exc:  # noqa: BLE001
+                writer_b_err.append(exc)
+            finally:
+                writer_b_done.set()
+
+        with mock.patch("artifact_contract.os.replace", side_effect=hook_replace):
+            t_a = threading.Thread(target=run_writer_a, name="writer-a")
+            t_a.start()
+            self.assertTrue(writer_a_at_mirror.wait(timeout=5.0), "Writer A never reached mirror replace")
+
+            # Writer A has committed value 2 and still holds the per-target lock.
+            mid_arr, _ = ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=False)
+            np.testing.assert_allclose(mid_arr, arr_v2)
+
+            # Start Writer B targeting the same path; it MUST block behind Writer A's lock.
+            t_b = threading.Thread(target=run_writer_b, name="writer-b")
+            t_b.start()
+            self.assertFalse(
+                writer_b_done.wait(timeout=0.15),
+                "Writer B must not interleave mid-publish while Writer A holds the per-target lock",
+            )
+
+            # Release Writer A to fail mirror replace, roll back 2->1 cleanly under lock, and release lock.
+            release_writer_a.set()
+            t_a.join(timeout=5.0)
+            t_b.join(timeout=5.0)
+            self.assertFalse(t_a.is_alive())
+            self.assertFalse(t_b.is_alive())
+
+        self.assertEqual(1, len(writer_a_err))
+        self.assertIsInstance(writer_a_err[0], OSError)
+        self.assertEqual([], writer_b_err)
+
+        # Writer B ran strictly after Writer A finished rollback; final artifact is value 3 and strictly valid.
+        final_arr, final_meta = ac.load_activation_artifact(
+            target, require_provenance=True, strict_sidecar=True
+        )
+        np.testing.assert_allclose(final_arr, arr_v3)
+        self.assertEqual(ac.sha256_array(arr_v3), final_meta["activations_sha256"])
+        self.assertEqual("ok", ac.verify_sidecar_sync(target, repair=False)["status"])
+
+    def test_same_path_cross_process_writers_serialize_via_flock(self):
+        target = self.root / "proc_acts.npz"
+        ready_flag = self.root / "writer_a.ready"
+        release_flag = self.root / "writer_a.release"
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.0
+        arr_v3 = np.ones((2, 2, 4), dtype=np.float32) * 3.0
+
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+
+        writer_a_code = (
+            "import os, sys, time, numpy as np\n"
+            "from pathlib import Path\n"
+            "import artifact_contract as ac\n"
+            "model, target, ready, release = map(Path, sys.argv[1:5])\n"
+            "sidecar = ac.provenance_sidecar_path(target)\n"
+            "real_replace = ac.os.replace\n"
+            "def pause_then_fail(src, dst):\n"
+            "    if Path(dst) == sidecar:\n"
+            "        ready.write_text('paused', encoding='utf-8')\n"
+            "        deadline = time.monotonic() + 10.0\n"
+            "        while not release.exists():\n"
+            "            if time.monotonic() > deadline:\n"
+            "                raise TimeoutError('timed out waiting for release flag')\n"
+            "            time.sleep(0.01)\n"
+            "        raise OSError('synthetic cross-process mirror failure')\n"
+            "    return real_replace(src, dst)\n"
+            "ac.os.replace = pause_then_fail\n"
+            "arr = np.ones((2, 2, 4), dtype=np.float32) * 2.0\n"
+            "prompts = ['prompt alpha', 'prompt beta']\n"
+            "meta = ac.build_activation_provenance(\n"
+            "    model_provenance=ac.collect_model_provenance(model),\n"
+            "    prompts=prompts, prompt_format='flat', activations=arr,\n"
+            "    capture_script='abl08_writer_a',\n"
+            ")\n"
+            "try:\n"
+            "    ac.save_activation_artifact(target, arr, prompts, meta)\n"
+            "except OSError:\n"
+            "    raise SystemExit(42)\n"
+            "raise SystemExit(1)\n"
+        )
+
+        writer_b_code = (
+            "import sys, numpy as np\n"
+            "from pathlib import Path\n"
+            "import artifact_contract as ac\n"
+            "model, target = map(Path, sys.argv[1:3])\n"
+            "arr = np.ones((2, 2, 4), dtype=np.float32) * 3.0\n"
+            "prompts = ['prompt alpha', 'prompt beta']\n"
+            "meta = ac.build_activation_provenance(\n"
+            "    model_provenance=ac.collect_model_provenance(model),\n"
+            "    prompts=prompts, prompt_format='flat', activations=arr,\n"
+            "    capture_script='abl08_writer_b',\n"
+            ")\n"
+            "ac.save_activation_artifact(target, arr, prompts, meta)\n"
+        )
+
+        env = self._spawn_env()
+        proc_a = subprocess.Popen(
+            [sys.executable, "-c", writer_a_code, str(self.model_dir), str(target), str(ready_flag), str(release_flag)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc_b = None
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_flag.exists():
+                if proc_a.poll() is not None:
+                    out_a, err_a = proc_a.communicate(timeout=5)
+                    self.fail(f"Writer A exited early ({proc_a.returncode}): {out_a} {err_a}")
+                self.assertLess(time.monotonic(), deadline, "timed out waiting for Writer A to pause at mirror replace")
+                time.sleep(0.01)
+
+            # Writer A holds flock on target; spawn Writer B targeting the exact same path.
+            proc_b = subprocess.Popen(
+                [sys.executable, "-c", writer_b_code, str(self.model_dir), str(target)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.15)
+            self.assertIsNone(
+                proc_b.poll(),
+                "Cross-process Writer B must block on fcntl.flock while Writer A is mid-publish",
+            )
+
+            # Release Writer A to fail mirror replace, roll back under lock, and release flock.
+            release_flag.write_text("go", encoding="utf-8")
+            _, err_a = proc_a.communicate(timeout=10)
+            _, err_b = proc_b.communicate(timeout=10)
+            self.assertEqual(42, proc_a.returncode, err_a)
+            self.assertEqual(0, proc_b.returncode, err_b)
+        finally:
+            for p in (proc_a, proc_b):
+                if p is not None and p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+
+        final_arr, final_meta = ac.load_activation_artifact(
+            target, require_provenance=True, strict_sidecar=True
+        )
+        np.testing.assert_allclose(final_arr, arr_v3)
+        self.assertEqual(ac.sha256_array(arr_v3), final_meta["activations_sha256"])
+        self.assertEqual("ok", ac.verify_sidecar_sync(target, repair=False)["status"])
+
+    def test_sidecar_repair_serializes_with_same_path_publish(self):
+        target = self.root / "repair_race.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.0
+        arr_v2 = np.ones((2, 2, 4), dtype=np.float32) * 2.0
+
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+        sidecar.write_text("{stale-corrupt", encoding="utf-8")
+
+        writer_at_mirror = threading.Event()
+        release_writer = threading.Event()
+        repair_done = threading.Event()
+        writer_tid_box: list[int] = []
+        repair_result: list[dict] = []
+        repair_err: list[BaseException] = []
+
+        real_replace = os.replace
+
+        def hook_replace(src, dst):
+            if (
+                Path(dst) == sidecar
+                and writer_tid_box
+                and threading.get_ident() == writer_tid_box[0]
+            ):
+                writer_at_mirror.set()
+                self.assertTrue(release_writer.wait(timeout=5.0))
+            return real_replace(src, dst)
+
+        def run_writer() -> None:
+            writer_tid_box.append(threading.get_ident())
+            _save_valid_acts(target, self.model_dir, self.prompts, arr_v2)
+
+        def run_repair() -> None:
+            try:
+                repair_result.append(ac.verify_sidecar_sync(target, repair=True))
+            except BaseException as exc:  # noqa: BLE001
+                repair_err.append(exc)
+            finally:
+                repair_done.set()
+
+        with mock.patch("artifact_contract.os.replace", side_effect=hook_replace):
+            t_w = threading.Thread(target=run_writer, name="writer-v2")
+            t_w.start()
+            self.assertTrue(writer_at_mirror.wait(timeout=5.0))
+
+            t_r = threading.Thread(target=run_repair, name="repair-sidecar")
+            t_r.start()
+            self.assertFalse(
+                repair_done.wait(timeout=0.15),
+                "verify_sidecar_sync(repair=True) must serialize behind an in-flight publish",
+            )
+
+            release_writer.set()
+            t_w.join(timeout=5.0)
+            t_r.join(timeout=5.0)
+            self.assertFalse(t_w.is_alive())
+            self.assertFalse(t_r.is_alive())
+
+        self.assertEqual([], repair_err)
+        self.assertEqual(1, len(repair_result))
+        self.assertEqual("ok", repair_result[0]["status"])
+
+        final_arr, final_meta = ac.load_activation_artifact(
+            target, require_provenance=True, strict_sidecar=True
+        )
+        np.testing.assert_allclose(final_arr, arr_v2)
+        self.assertEqual(ac.sha256_array(arr_v2), final_meta["activations_sha256"])
+
+    def test_conditioned_rollback_guard_never_overwrites_newer_artifact_even_if_lock_bypassed(self):
+        # Defense-in-depth: even if an uncoordinated external writer bypasses the lock and
+        # installs value 3 while Writer A is paused at mirror replace after committing value 2,
+        # Writer A's rollback MUST inspect the currently installed .npz digest/identity and
+        # refuse to roll back value 1 (or unlink) over Writer B's successful value 3 artifact.
+        target = self.root / "guarded_existing.npz"
+        sidecar = ac.provenance_sidecar_path(target)
+        arr_v1 = np.ones((2, 2, 4), dtype=np.float32) * 1.0
+        arr_v2 = np.ones((2, 2, 4), dtype=np.float32) * 2.0
+        arr_v3 = np.ones((2, 2, 4), dtype=np.float32) * 3.0
+
+        _save_valid_acts(target, self.model_dir, self.prompts, arr_v1)
+
+        real_replace = os.replace
+        writer_b_installed = {"done": False}
+
+        def interleave_then_fail_a(src, dst):
+            if Path(dst) == sidecar and not writer_b_installed["done"]:
+                writer_b_installed["done"] = True
+                # Uncoordinated Writer B commits value 3 + sidecar 3 while Writer A is paused.
+                _save_valid_acts(target, self.model_dir, self.prompts, arr_v3)
+                # Strict verification succeeds immediately for Writer B.
+                b_arr, _ = ac.load_activation_artifact(target, require_provenance=True, strict_sidecar=True)
+                np.testing.assert_allclose(b_arr, arr_v3)
+                # Now Writer A encounters a mirror I/O fault.
+                raise OSError("synthetic mirror I/O fault after Writer B committed value 3")
+            return real_replace(src, dst)
+
+        with mock.patch("artifact_contract._exclusive_artifact_lock", side_effect=lambda _p: nullcontext()), \
+             mock.patch("artifact_contract.os.replace", side_effect=interleave_then_fail_a):
+            with self.assertRaisesRegex(OSError, "synthetic mirror I/O fault"):
+                _save_valid_acts(target, self.model_dir, self.prompts, arr_v2)
+
+        # Value 3 and its mirror MUST remain completely intact and pass strict verification!
+        loaded_arr, loaded_meta = ac.load_activation_artifact(
+            target, require_provenance=True, strict_sidecar=True
+        )
+        np.testing.assert_allclose(loaded_arr, arr_v3)
+        self.assertEqual(ac.sha256_array(arr_v3), loaded_meta["activations_sha256"])
+        self.assertEqual("ok", ac.verify_sidecar_sync(target, repair=False)["status"])
+
+        # Same defense-in-depth guard for a brand-new target (must NOT unlink Writer B's artifact!).
+        fresh = self.root / "guarded_fresh.npz"
+        fresh_sidecar = ac.provenance_sidecar_path(fresh)
+        fresh_b_installed = {"done": False}
+
+        def interleave_fresh_then_fail_a(src, dst):
+            if Path(dst) == fresh_sidecar and not fresh_b_installed["done"]:
+                fresh_b_installed["done"] = True
+                _save_valid_acts(fresh, self.model_dir, self.prompts, arr_v3)
+                raise OSError("synthetic fresh mirror fault")
+            return real_replace(src, dst)
+
+        with mock.patch("artifact_contract._exclusive_artifact_lock", side_effect=lambda _p: nullcontext()), \
+             mock.patch("artifact_contract.os.replace", side_effect=interleave_fresh_then_fail_a):
+            with self.assertRaisesRegex(OSError, "synthetic fresh mirror fault"):
+                _save_valid_acts(fresh, self.model_dir, self.prompts, arr_v2)
+
+        self.assertTrue(fresh.is_file())
+        fresh_arr, _ = ac.load_activation_artifact(fresh, require_provenance=True, strict_sidecar=True)
+        np.testing.assert_allclose(fresh_arr, arr_v3)
+
+        # Same defense-in-depth guard for direction artifacts (save_direction_artifact).
+        dir_target = self.root / "guarded_dir.npz"
+        dir_sidecar = ac.provenance_sidecar_path(dir_target)
+        model_prov = ac.collect_model_provenance(self.model_dir)
+
+        def save_dir(mag_val: float) -> None:
+            ac.save_direction_artifact(
+                dir_target,
+                directions=np.ones((2, 4), dtype=np.float32) * 0.5,
+                magnitudes=np.array([mag_val, mag_val], dtype=np.float32),
+                best_layers=np.array([0, 1], dtype=np.int64),
+                provenance=dict(model_prov),
+            )
+
+        save_dir(1.0)
+        dir_b_installed = {"done": False}
+
+        def interleave_dir_then_fail_a(src, dst):
+            if Path(dst) == dir_sidecar and not dir_b_installed["done"]:
+                dir_b_installed["done"] = True
+                save_dir(3.0)
+                raise OSError("synthetic direction mirror fault")
+            return real_replace(src, dst)
+
+        with mock.patch("artifact_contract._exclusive_artifact_lock", side_effect=lambda _p: nullcontext()), \
+             mock.patch("artifact_contract.os.replace", side_effect=interleave_dir_then_fail_a):
+            with self.assertRaisesRegex(OSError, "synthetic direction mirror fault"):
+                save_dir(2.0)
+
+        loaded_dir = ac.load_direction_artifact(
+            dir_target, expected_model_ref=self.model_dir, require_provenance=True, strict_sidecar=True
+        )
+        np.testing.assert_allclose(loaded_dir["magnitudes"], np.array([3.0, 3.0], dtype=np.float32))
+        self.assertEqual("ok", ac.verify_sidecar_sync(dir_target, repair=False)["status"])
 
 
 if __name__ == "__main__":

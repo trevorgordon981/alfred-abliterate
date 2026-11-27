@@ -10,6 +10,7 @@ only after all checks pass.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import inspect
@@ -20,7 +21,13 @@ import platform
 import shutil
 import sys
 import tempfile
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -471,6 +478,91 @@ def _backup_existing(src: Path, dst: Path) -> bool:
     return True
 
 
+_TARGET_LOCKS_GUARD = threading.Lock()
+_TARGET_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _canonical_target_path(target_npz: str | Path) -> Path:
+    p = Path(target_npz)
+    return p.parent.resolve() / p.name
+
+
+def _artifact_lock_path(resolved_target: Path) -> Path:
+    return resolved_target.with_name(f".{resolved_target.name}.lock")
+
+
+def _get_inprocess_target_lock(resolved_target: Path) -> threading.Lock:
+    with _TARGET_LOCKS_GUARD:
+        lock = _TARGET_LOCKS.get(resolved_target)
+        if lock is None:
+            lock = threading.Lock()
+            _TARGET_LOCKS[resolved_target] = lock
+        return lock
+
+
+@contextmanager
+def _exclusive_artifact_lock(target_npz: str | Path) -> Iterator[None]:
+    """Serialize same-path publishes and sidecar repairs across threads and processes.
+
+    Acquires an in-process per-target ``threading.Lock`` keyed by the resolved
+    target path followed by an exclusive POSIX ``fcntl.flock`` on an adjacent
+    dot-lockfile.  The lockfile is intentionally never unlinked on release to
+    prevent the POSIX unlink/recreate flock race.
+    """
+    p = Path(target_npz)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    resolved = _canonical_target_path(p)
+    thread_lock = _get_inprocess_target_lock(resolved)
+    lock_path = _artifact_lock_path(resolved)
+
+    with thread_lock:
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_ino == 0:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _current_file_matches_installed(
+    target_npz: Path,
+    *,
+    expected_sha256: str,
+    expected_identity: tuple[int, int] | None,
+) -> bool:
+    """Return True only if ``target_npz`` still holds the exact file this writer installed."""
+    try:
+        st = target_npz.stat()
+    except OSError:
+        return False
+    if expected_identity is not None and st.st_ino != 0:
+        if (st.st_dev, st.st_ino) != expected_identity:
+            return False
+    try:
+        return sha256_file(target_npz) == expected_sha256
+    except OSError:
+        return False
+
+
 def _publish_artifact_pair(
     target_npz: Path,
     *,
@@ -486,11 +578,19 @@ def _publish_artifact_pair(
     in an isolated staging directory on the target filesystem and verified
     strictly (including exact sidecar parity) BEFORE touching any live target.
 
+    Same-target publishes (and ``verify_sidecar_sync(..., repair=True)`` calls)
+    are serialized under an exclusive per-target lock (in-process
+    ``threading.Lock`` + cross-process ``fcntl.flock`` keyed by the resolved
+    target path) so concurrent writers cannot interleave mid-publish.
+
     **Single-rename atomic commit point:** ``os.replace(staged_npz, target_npz)``
     commits the complete, self-contained artifact in one atomic POSIX rename.
     The companion ``.provenance.json`` mirror is then refreshed:
       - If a caught Python exception occurs during the mirror replace, the
-        prior ``.npz`` is rolled back and the exception is raised.
+        prior ``.npz`` is rolled back ONLY if the currently installed
+        ``target_npz`` still matches the exact SHA-256 digest and file identity
+        installed by THIS writer (defense-in-depth so an older writer can never
+        roll back over a newer committed artifact), and the exception is raised.
       - If the writer is terminated abruptly (e.g. ``SIGKILL`` / ``os._exit``)
         at ANY syscall boundary—including right between the ``.npz`` rename and
         the sidecar mirror refresh—the active ``.npz`` remains 100% readable,
@@ -499,55 +599,66 @@ def _publish_artifact_pair(
     """
     target_npz.parent.mkdir(parents=True, exist_ok=True)
     target_sidecar = provenance_sidecar_path(target_npz)
-    stage_dir = Path(
-        tempfile.mkdtemp(prefix=f".{target_npz.name}.stage.", dir=str(target_npz.parent))
-    )
-    try:
-        staged_npz = stage_dir / target_npz.name
-        staged_sidecar = provenance_sidecar_path(staged_npz)
 
-        write_npz(staged_npz)
-        _fsync_file(staged_npz)
-
-        sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-        with staged_sidecar.open("w", encoding="utf-8") as fh:
-            fh.write(sidecar_text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-
-        # Validate the NEW staged .npz (and exact staged sidecar parity)
-        # BEFORE touching either live target path.
-        validator(staged_npz)
-
-        backup_npz = stage_dir / f"{target_npz.name}.bak"
-        had_backup_npz = _backup_existing(target_npz, backup_npz)
-
-        npz_replaced = False
-        sidecar_replaced = False
+    with _exclusive_artifact_lock(target_npz):
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=f".{target_npz.name}.stage.", dir=str(target_npz.parent))
+        )
         try:
-            # Sole atomic commit point for the authoritative self-contained .npz.
-            os.replace(staged_npz, target_npz)
-            npz_replaced = True
-            # Refresh the human-readable .provenance.json informational mirror.
-            os.replace(staged_sidecar, target_sidecar)
-            sidecar_replaced = True
-        except BaseException:
-            if npz_replaced and not sidecar_replaced:
+            staged_npz = stage_dir / target_npz.name
+            staged_sidecar = provenance_sidecar_path(staged_npz)
+
+            write_npz(staged_npz)
+            _fsync_file(staged_npz)
+
+            sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            with staged_sidecar.open("w", encoding="utf-8") as fh:
+                fh.write(sidecar_text)
+                fh.flush()
                 try:
-                    if had_backup_npz:
-                        os.replace(backup_npz, target_npz)
-                    else:
-                        target_npz.unlink(missing_ok=True)
+                    os.fsync(fh.fileno())
                 except OSError:
                     pass
-            raise
 
-        _fsync_dir(target_npz.parent)
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+            # Validate the NEW staged .npz (and exact staged sidecar parity)
+            # BEFORE touching either live target path.
+            validator(staged_npz)
+
+            installed_npz_sha256 = sha256_file(staged_npz)
+            installed_npz_identity = _file_identity(staged_npz)
+
+            backup_npz = stage_dir / f"{target_npz.name}.bak"
+            had_backup_npz = _backup_existing(target_npz, backup_npz)
+
+            npz_replaced = False
+            sidecar_replaced = False
+            try:
+                # Sole atomic commit point for the authoritative self-contained .npz.
+                os.replace(staged_npz, target_npz)
+                npz_replaced = True
+                # Refresh the human-readable .provenance.json informational mirror.
+                os.replace(staged_sidecar, target_sidecar)
+                sidecar_replaced = True
+            except BaseException:
+                if npz_replaced and not sidecar_replaced:
+                    if _current_file_matches_installed(
+                        target_npz,
+                        expected_sha256=installed_npz_sha256,
+                        expected_identity=installed_npz_identity,
+                    ):
+                        try:
+                            if had_backup_npz:
+                                os.replace(backup_npz, target_npz)
+                            else:
+                                target_npz.unlink(missing_ok=True)
+                            _fsync_dir(target_npz.parent)
+                        except OSError:
+                            pass
+                raise
+
+            _fsync_dir(target_npz.parent)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _load_npz_strict(path: str | Path) -> dict[str, np.ndarray]:
@@ -643,82 +754,100 @@ def verify_sidecar_sync(
 
     Validates the ``.npz`` artifact strictly from its authoritative embedded
     ``metadata_json`` first so a corrupt ``.npz`` can never be used to repair
-    a sidecar.
+    a sidecar.  When ``repair=True``, acquires the same exclusive per-target
+    lock used by artifact publication so repair cannot interleave with or
+    clobber a concurrent publish to the same path.
     """
     p = Path(artifact_path)
-    npz_data = _load_npz_strict(p)
-    embedded = _extract_embedded_metadata(npz_data, p, strict_sidecar=False)
-    if not isinstance(embedded, dict) or "metadata_json" not in npz_data:
-        raise ArtifactValidationError(
-            f"{p} lacks embedded metadata_json required to verify/sync provenance sidecar"
-        )
+    if repair and not p.parent.is_dir():
+        raise ArtifactValidationError(f"artifact file not found: {p}")
 
-    art_type = embedded.get("artifact_type")
-    if art_type == "activations":
-        _, meta = load_activation_artifact(p, require_provenance=True, strict_sidecar=False)
-    elif art_type == "direction":
-        meta = load_direction_artifact(p, require_provenance=True, strict_sidecar=False)["provenance"]
-    else:
-        raise ArtifactValidationError(
-            f"{p} has unsupported artifact_type={art_type!r} in embedded metadata_json"
-        )
-    assert meta is not None
+    lock_ctx = _exclusive_artifact_lock(p) if repair else nullcontext()
+    with lock_ctx:
+        npz_data = _load_npz_strict(p)
+        embedded = _extract_embedded_metadata(npz_data, p, strict_sidecar=False)
+        if not isinstance(embedded, dict) or "metadata_json" not in npz_data:
+            raise ArtifactValidationError(
+                f"{p} lacks embedded metadata_json required to verify/sync provenance sidecar"
+            )
 
-    sidecar_path = provenance_sidecar_path(p)
-    in_sync = False
-    mismatch_reason = None
-    if not sidecar_path.is_file():
-        mismatch_reason = f"missing provenance sidecar {sidecar_path}"
-    else:
-        try:
-            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            mismatch_reason = f"corrupt provenance sidecar {sidecar_path}: {exc}"
+        art_type = embedded.get("artifact_type")
+        if art_type == "activations":
+            _, meta = load_activation_artifact(p, require_provenance=True, strict_sidecar=False)
+        elif art_type == "direction":
+            meta = load_direction_artifact(p, require_provenance=True, strict_sidecar=False)["provenance"]
         else:
-            if not isinstance(sidecar, dict):
-                mismatch_reason = f"provenance sidecar {sidecar_path} must be a JSON object"
-            elif sidecar != meta:
-                mismatch_reason = f"embedded metadata_json does not match provenance sidecar {sidecar_path}"
-            else:
-                in_sync = True
+            raise ArtifactValidationError(
+                f"{p} has unsupported artifact_type={art_type!r} in embedded metadata_json"
+            )
+        assert meta is not None
 
-    if in_sync:
+        observed_npz_sha256 = sha256_file(p)
+        observed_npz_identity = _file_identity(p)
+
+        sidecar_path = provenance_sidecar_path(p)
+        in_sync = False
+        mismatch_reason = None
+        if not sidecar_path.is_file():
+            mismatch_reason = f"missing provenance sidecar {sidecar_path}"
+        else:
+            try:
+                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                mismatch_reason = f"corrupt provenance sidecar {sidecar_path}: {exc}"
+            else:
+                if not isinstance(sidecar, dict):
+                    mismatch_reason = f"provenance sidecar {sidecar_path} must be a JSON object"
+                elif sidecar != meta:
+                    mismatch_reason = f"embedded metadata_json does not match provenance sidecar {sidecar_path}"
+                else:
+                    in_sync = True
+
+        if in_sync:
+            return {
+                "status": "ok",
+                "artifact": str(p),
+                "sidecar": str(sidecar_path),
+                "artifact_type": art_type,
+            }
+
+        if not repair:
+            raise ArtifactValidationError(mismatch_reason or f"sidecar out of sync for {p}")
+
+        sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{sidecar_path.name}.sync.",
+            dir=str(sidecar_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(sidecar_text)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            if not _current_file_matches_installed(
+                p,
+                expected_sha256=observed_npz_sha256,
+                expected_identity=observed_npz_identity,
+            ):
+                raise ArtifactValidationError(
+                    f"artifact {p} changed during sidecar repair; refusing to overwrite provenance mirror"
+                )
+            os.replace(tmp_path, sidecar_path)
+            _fsync_dir(sidecar_path.parent)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
         return {
-            "status": "ok",
+            "status": "repaired",
             "artifact": str(p),
             "sidecar": str(sidecar_path),
             "artifact_type": art_type,
+            "previous_issue": mismatch_reason,
         }
-
-    if not repair:
-        raise ArtifactValidationError(mismatch_reason or f"sidecar out of sync for {p}")
-
-    sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{sidecar_path.name}.sync.",
-        dir=str(sidecar_path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(sidecar_text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, sidecar_path)
-        _fsync_dir(sidecar_path.parent)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-    return {
-        "status": "repaired",
-        "artifact": str(p),
-        "sidecar": str(sidecar_path),
-        "artifact_type": art_type,
-        "previous_issue": mismatch_reason,
-    }
 
 
 def build_activation_provenance(
