@@ -153,9 +153,9 @@ log "Computing safety direction..."
 # Step 4: Verify published candidate directions before writing candidate config
 log "Verifying candidate direction artifacts..."
 "$PYTHON" "$WORKDIR/artifact_contract.py" verify-direction \
-    --artifact "$REFUSAL_DIR" --require-provenance 2>&1 | tee -a "$LOG"
+    --artifact "$REFUSAL_DIR" --model "$MODEL" --require-provenance 2>&1 | tee -a "$LOG"
 "$PYTHON" "$WORKDIR/artifact_contract.py" verify-direction \
-    --artifact "$SAFETY_DIR" --require-provenance 2>&1 | tee -a "$LOG"
+    --artifact "$SAFETY_DIR" --model "$MODEL" --require-provenance 2>&1 | tee -a "$LOG"
 
 log "Writing candidate config..."
 "$PYTHON" - "$CONFIG" "$MODEL" "$TOP_K" "$REFUSAL_DIR" "$SAFETY_DIR" <<'PYEOF'

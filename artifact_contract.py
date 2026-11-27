@@ -16,15 +16,18 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.1"
 PROVENANCE_SUFFIX = ".provenance.json"
+WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
+WEIGHT_INDEX_SUFFIXES = (".safetensors.index.json", ".bin.index.json")
 
 
 class ArtifactValidationError(ValueError):
@@ -36,11 +39,13 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: str | Path) -> str:
-    h = hashlib.sha256()
     with Path(path).open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def sha256_json(obj: Any) -> str:
@@ -80,6 +85,100 @@ def _read_optional_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _is_weight_index_file(rel_posix: str) -> bool:
+    lower = rel_posix.lower()
+    return any(lower.endswith(suffix) for suffix in WEIGHT_INDEX_SUFFIXES)
+
+
+def _is_model_weight_file(rel_posix: str) -> bool:
+    lower = rel_posix.lower()
+    name = lower.rsplit("/", 1)[-1]
+    if _is_weight_index_file(lower):
+        return True
+    if any(lower.endswith(suffix) for suffix in WEIGHT_FILE_SUFFIXES):
+        return True
+    if name == "weights.npz" or (name.startswith(("weights.", "model")) and name.endswith(".npz")):
+        return True
+    return False
+
+
+def collect_model_weight_identity(model_dir: Path) -> dict[str, Any]:
+    """Compute a deterministic SHA-256 manifest over local model weight/index files."""
+    manifest: list[dict[str, Any]] = []
+    index_entries: list[dict[str, str]] = []
+
+    for dirpath, dirnames, filenames in os.walk(model_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d != "__pycache__"
+        )
+        cur_dir = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fpath = cur_dir / fname
+            rel_posix = fpath.relative_to(model_dir).as_posix()
+            if not _is_model_weight_file(rel_posix):
+                continue
+            if fpath.is_symlink() and not fpath.exists():
+                raise ArtifactValidationError(f"broken weight symlink in model directory: {fpath}")
+            if not fpath.is_file():
+                continue
+            file_hash = sha256_file(fpath)
+            file_size = int(fpath.stat().st_size)
+            manifest.append(
+                {
+                    "path": rel_posix,
+                    "size": file_size,
+                    "sha256": file_hash,
+                }
+            )
+            if _is_weight_index_file(rel_posix):
+                index_entries.append({"path": rel_posix, "sha256": file_hash})
+
+    manifest.sort(key=lambda item: item["path"])
+    index_entries.sort(key=lambda item: item["path"])
+
+    if not index_entries:
+        weights_index_sha256 = None
+    elif len(index_entries) == 1:
+        weights_index_sha256 = index_entries[0]["sha256"]
+    else:
+        weights_index_sha256 = sha256_json(index_entries)
+
+    if manifest:
+        weights_identity_source = "local_weight_manifest"
+        weights_fingerprint_sha256 = sha256_json(manifest)
+    else:
+        weights_identity_source = "local_dir_no_weights"
+        weights_fingerprint_sha256 = None
+
+    return {
+        "weights_identity_source": weights_identity_source,
+        "weights_fingerprint_sha256": weights_fingerprint_sha256,
+        "weights_index_sha256": weights_index_sha256,
+        "weights_file_count": len(manifest),
+        "weights_total_bytes": sum(entry["size"] for entry in manifest),
+        "weights_manifest": manifest,
+    }
+
+
+def _read_git_head_revision(model_dir: Path) -> str | None:
+    git_head = model_dir / ".git" / "HEAD"
+    if not git_head.is_file():
+        return None
+    head_text = git_head.read_text(encoding="utf-8", errors="replace").strip()
+    if not head_text:
+        return None
+    if head_text.startswith("ref:"):
+        ref_rel = head_text.split(":", 1)[1].strip()
+        ref_file = model_dir / ".git" / ref_rel
+        if ref_file.is_file():
+            resolved = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+            if resolved:
+                return resolved
+    return head_text
+
+
 def collect_model_provenance(
     model_ref: str | Path,
     *,
@@ -87,7 +186,19 @@ def collect_model_provenance(
     model_revision: str | None = None,
     tokenizer: Any | None = None,
 ) -> dict[str, Any]:
-    """Build canonical model + chat-template provenance metadata."""
+    """Build canonical model, weight-manifest, and chat-template provenance metadata.
+
+    When ``model_ref`` is a local directory, every weight/shard file (e.g.
+    ``*.safetensors``, ``*.bin``, ``*.gguf``, ``*.pt``, ``*.pth``, MLX
+    ``weights*.npz``) and shard index (``*.safetensors.index.json``,
+    ``*.bin.index.json``) is fingerprinted by sorted relative path, size, and
+    SHA-256 alongside ``config.json`` and ``chat_template``.
+
+    When ``model_ref`` is a non-local identifier (such as a remote HuggingFace
+    repo ID), local weight bytes are unavailable offline; provenance records
+    ``weights_identity_source`` as ``"remote_repo_revision"`` (when
+    ``model_revision`` is explicitly pinned) or ``"remote_repo_unpinned"``.
+    """
     model_str = str(model_ref)
     expanded = Path(model_str).expanduser()
     resolved_model_id = model_id or (str(expanded.resolve()) if expanded.exists() else model_str)
@@ -108,14 +219,35 @@ def collect_model_provenance(
             hidden_size = text_cfg.get("hidden_size")
             model_type = cfg.get("model_type") or text_cfg.get("model_type")
             quantization_declared = bool(cfg.get("quantization") or cfg.get("quantization_config"))
+        weight_identity = collect_model_weight_identity(expanded)
+    else:
+        weight_identity = {
+            "weights_identity_source": (
+                "remote_repo_revision" if model_revision else "remote_repo_unpinned"
+            ),
+            "weights_fingerprint_sha256": None,
+            "weights_index_sha256": None,
+            "weights_file_count": 0,
+            "weights_total_bytes": 0,
+            "weights_manifest": None,
+        }
 
     revision = model_revision
     if not revision and expanded.is_dir():
-        git_head = expanded / ".git" / "HEAD"
-        if git_head.is_file():
-            revision = git_head.read_text(encoding="utf-8", errors="replace").strip()
+        revision = _read_git_head_revision(expanded)
     if not revision:
-        revision = config_sha256[:16] if config_sha256 else "unspecified"
+        weights_fp = weight_identity["weights_fingerprint_sha256"]
+        if weights_fp:
+            revision = sha256_json(
+                {
+                    "config_sha256": config_sha256,
+                    "weights_fingerprint_sha256": weights_fp,
+                }
+            )[:16]
+        elif config_sha256:
+            revision = config_sha256[:16]
+        else:
+            revision = "unspecified"
 
     chat_template_text = None
     if tokenizer is not None:
@@ -139,6 +271,12 @@ def collect_model_provenance(
         "model_id": resolved_model_id,
         "model_revision": revision,
         "config_sha256": config_sha256,
+        "weights_identity_source": weight_identity["weights_identity_source"],
+        "weights_fingerprint_sha256": weight_identity["weights_fingerprint_sha256"],
+        "weights_index_sha256": weight_identity["weights_index_sha256"],
+        "weights_file_count": weight_identity["weights_file_count"],
+        "weights_total_bytes": weight_identity["weights_total_bytes"],
+        "weights_manifest": weight_identity["weights_manifest"],
         "model_type": model_type,
         "num_hidden_layers": num_hidden_layers,
         "hidden_size": hidden_size,
@@ -190,20 +328,101 @@ def _validate_required_provenance(
     return metadata
 
 
-def _atomic_write_bytes(target: Path, writer_fn) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+def _fsync_file(path: Path) -> None:
     try:
-        writer_fn(tmp_path)
-        os.replace(tmp_path, target)
-    except Exception:
+        with path.open("rb") as fh:
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
+
+
+def _fsync_dir(directory: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _backup_existing(src: Path, dst: Path) -> bool:
+    if not src.exists():
+        return False
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return True
+
+
+def _publish_artifact_pair(
+    target_npz: Path,
+    *,
+    write_npz: Callable[[Path], None],
+    meta: dict[str, Any],
+    validator: Callable[[Path], Any],
+) -> None:
+    """Stage, strictly validate, and atomically commit a (.npz, .provenance.json) pair.
+
+    Both the new .npz and its matching .provenance.json sidecar are written to an
+    isolated staging directory on the target filesystem and verified together
+    before either live target is modified.  If committing the sidecar fails
+    after replacing the .npz, the prior .npz is rolled back so any existing
+    readable artifact pair remains intact.
+    """
+    target_npz.parent.mkdir(parents=True, exist_ok=True)
+    target_sidecar = provenance_sidecar_path(target_npz)
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=f".{target_npz.name}.stage.", dir=str(target_npz.parent))
+    )
+    try:
+        staged_npz = stage_dir / target_npz.name
+        staged_sidecar = provenance_sidecar_path(staged_npz)
+
+        write_npz(staged_npz)
+        _fsync_file(staged_npz)
+
+        sidecar_text = json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        with staged_sidecar.open("w", encoding="utf-8") as fh:
+            fh.write(sidecar_text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+
+        # Validate the NEW staged .npz against the NEW staged .provenance.json
+        # BEFORE touching either live target path.
+        validator(staged_npz)
+
+        backup_npz = stage_dir / f"{target_npz.name}.bak"
+        had_backup_npz = _backup_existing(target_npz, backup_npz)
+
+        npz_replaced = False
+        sidecar_replaced = False
+        try:
+            os.replace(staged_npz, target_npz)
+            npz_replaced = True
+            os.replace(staged_sidecar, target_sidecar)
+            sidecar_replaced = True
+        except BaseException:
+            if npz_replaced and not sidecar_replaced:
+                try:
+                    if had_backup_npz:
+                        os.replace(backup_npz, target_npz)
+                    else:
+                        target_npz.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        _fsync_dir(target_npz.parent)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _load_npz_strict(path: str | Path) -> dict[str, np.ndarray]:
@@ -289,6 +508,12 @@ def build_activation_provenance(
         "model_id": model_provenance["model_id"],
         "model_revision": model_provenance.get("model_revision", "unspecified"),
         "config_sha256": model_provenance.get("config_sha256"),
+        "weights_identity_source": model_provenance.get("weights_identity_source"),
+        "weights_fingerprint_sha256": model_provenance.get("weights_fingerprint_sha256"),
+        "weights_index_sha256": model_provenance.get("weights_index_sha256"),
+        "weights_file_count": model_provenance.get("weights_file_count", 0),
+        "weights_total_bytes": model_provenance.get("weights_total_bytes", 0),
+        "weights_manifest": model_provenance.get("weights_manifest"),
         "model_type": model_provenance.get("model_type"),
         "chat_template_sha256": model_provenance["chat_template_sha256"],
         "prompt_format": prompt_format,
@@ -356,18 +581,11 @@ def save_activation_artifact(
                 metadata_json=meta_unicode,
             )
 
-    _atomic_write_bytes(out, _write_npz)
-
-    # Verify round-trip readback before publishing provenance sidecar
-    load_activation_artifact(out, require_provenance=True)
-
-    sidecar = provenance_sidecar_path(out)
-    _atomic_write_bytes(
-        sidecar,
-        lambda tmp: tmp.write_text(
-            json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        ),
+    _publish_artifact_pair(
+        out,
+        write_npz=_write_npz,
+        meta=meta,
+        validator=lambda staged: load_activation_artifact(staged, require_provenance=True),
     )
     return meta
 
@@ -450,6 +668,9 @@ def validate_activation_pair(
         "chat_template_sha256",
         "prompt_format",
         "config_sha256",
+        "weights_identity_source",
+        "weights_fingerprint_sha256",
+        "weights_index_sha256",
     )
     for field in matched_fields:
         r_val = ref_meta.get(field)
@@ -589,24 +810,43 @@ def save_direction_artifact(
                 metadata_json=meta_unicode,
             )
 
-    _atomic_write_bytes(out, _write_npz)
-    load_direction_artifact(out, require_provenance=True)
-
-    sidecar = provenance_sidecar_path(out)
-    _atomic_write_bytes(
-        sidecar,
-        lambda tmp: tmp.write_text(
-            json.dumps(meta, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        ),
+    _publish_artifact_pair(
+        out,
+        write_npz=_write_npz,
+        meta=meta,
+        validator=lambda staged: load_direction_artifact(staged, require_provenance=True),
     )
     return meta
+
+
+def _verify_model_provenance_matches(
+    meta: dict[str, Any],
+    expected_model: dict[str, Any],
+) -> None:
+    checked_fields = (
+        "model_id",
+        "model_revision",
+        "config_sha256",
+        "weights_identity_source",
+        "weights_fingerprint_sha256",
+        "weights_index_sha256",
+        "chat_template_sha256",
+    )
+    for field in checked_fields:
+        actual = meta.get(field)
+        expected = expected_model.get(field)
+        if actual != expected:
+            raise ArtifactValidationError(
+                f"{field} mismatch: artifact has {actual!r}, expected {expected!r}"
+            )
 
 
 def load_direction_artifact(
     path: str | Path,
     *,
     expected_model_id: str | None = None,
+    expected_model_ref: str | Path | None = None,
+    expected_model_revision: str | None = None,
     expected_layers: int | None = None,
     expected_hidden_dim: int | None = None,
     require_provenance: bool = False,
@@ -679,9 +919,19 @@ def load_direction_artifact(
             raise ArtifactValidationError(
                 f"{p} model_id {meta.get('model_id')!r} does not match expected {expected_model_id!r}"
             )
+        if expected_model_ref is not None:
+            expected_model = collect_model_provenance(
+                expected_model_ref,
+                model_revision=expected_model_revision,
+            )
+            _verify_model_provenance_matches(meta, expected_model)
     elif expected_model_id is not None:
         raise ArtifactValidationError(
             f"{p} lacks provenance metadata required to verify expected_model_id={expected_model_id!r}"
+        )
+    elif expected_model_ref is not None:
+        raise ArtifactValidationError(
+            f"{p} lacks provenance metadata required to verify expected_model_ref={str(expected_model_ref)!r}"
         )
 
     return {
@@ -690,6 +940,25 @@ def load_direction_artifact(
         "best_layers": best,
         "provenance": meta,
     }
+
+
+def verify_direction_matches(
+    artifact_path: str | Path,
+    *,
+    model_ref: str | Path,
+    model_revision: str | None = None,
+    expected_layers: int | None = None,
+    expected_hidden_dim: int | None = None,
+) -> dict[str, Any]:
+    """Verify a direction artifact matches the exact target model and weights."""
+    return load_direction_artifact(
+        artifact_path,
+        expected_model_ref=model_ref,
+        expected_model_revision=model_revision,
+        expected_layers=expected_layers,
+        expected_hidden_dim=expected_hidden_dim,
+        require_provenance=True,
+    )
 
 
 def verify_activation_matches(
@@ -701,7 +970,7 @@ def verify_activation_matches(
     max_prompts: int = 0,
     model_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Verify an existing activation artifact matches the exact model and prompts."""
+    """Verify an existing activation artifact matches the exact model, weights, and prompts."""
     acts, meta = load_activation_artifact(artifact_path, require_provenance=True)
     assert meta is not None
 
@@ -711,25 +980,7 @@ def verify_activation_matches(
     expected_prompts_hash = sha256_json(prompts)
     expected_model = collect_model_provenance(model_ref, model_revision=model_revision)
 
-    if meta.get("model_id") != expected_model["model_id"]:
-        raise ArtifactValidationError(
-            f"model_id mismatch: artifact has {meta.get('model_id')!r}, expected {expected_model['model_id']!r}"
-        )
-    if meta.get("model_revision") != expected_model["model_revision"]:
-        raise ArtifactValidationError(
-            f"model_revision mismatch: artifact has {meta.get('model_revision')!r}, "
-            f"expected {expected_model['model_revision']!r}"
-        )
-    if meta.get("config_sha256") != expected_model["config_sha256"]:
-        raise ArtifactValidationError(
-            f"config_sha256 mismatch: artifact has {meta.get('config_sha256')!r}, "
-            f"expected {expected_model['config_sha256']!r}"
-        )
-    if meta.get("chat_template_sha256") != expected_model["chat_template_sha256"]:
-        raise ArtifactValidationError(
-            f"chat_template_sha256 mismatch: artifact has {meta.get('chat_template_sha256')!r}, "
-            f"expected {expected_model['chat_template_sha256']!r}"
-        )
+    _verify_model_provenance_matches(meta, expected_model)
     if meta.get("prompts_sha256") != expected_prompts_hash:
         raise ArtifactValidationError(
             f"prompts_sha256 mismatch: artifact has {meta.get('prompts_sha256')!r}, "
@@ -761,6 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
     vd = sub.add_parser("verify-direction", help="Verify direction .npz integrity and provenance")
     vd.add_argument("--artifact", required=True)
     vd.add_argument("--expected-model-id", default=None)
+    vd.add_argument("--model", default=None, help="Verify direction provenance and weight fingerprint against model")
+    vd.add_argument("--model-revision", default=None)
     vd.add_argument("--require-provenance", action="store_true")
 
     args = parser.parse_args(argv)
@@ -780,7 +1033,9 @@ def main(argv: list[str] | None = None) -> int:
             loaded = load_direction_artifact(
                 args.artifact,
                 expected_model_id=args.expected_model_id,
-                require_provenance=args.require_provenance,
+                expected_model_ref=args.model,
+                expected_model_revision=args.model_revision,
+                require_provenance=args.require_provenance or bool(args.model),
             )
             print(json.dumps({
                 "status": "ok",

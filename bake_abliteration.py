@@ -141,10 +141,19 @@ def main():
                    help="Use per-layer direction from each directions file "
                         "(layer i's output projections get direction[i]). "
                         "Matches the inference-time hook's behavior.")
+    p.add_argument("--model-revision", default=None,
+                   help="Optional explicit model revision for direction provenance verification")
     args = p.parse_args()
 
     direction_files = [f.strip() for f in args.directions.split(",") if f.strip()]
-    direction_arrays = [load_direction_artifact(f) for f in direction_files]
+    direction_arrays = [
+        load_direction_artifact(
+            f,
+            expected_model_ref=args.model,
+            expected_model_revision=args.model_revision,
+        )
+        for f in direction_files
+    ]
 
     # Pick the direction to use as the global basis vector per file.
     # Late layers encode response-formation signal; using layer N-1 breaks the

@@ -121,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--temp", type=float, default=0.0, help="Decoding temperature (default 0.0 greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling top-p")
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
+    p.add_argument("--model-revision", default=None, help="Optional explicit model revision for provenance verification")
     p.add_argument("--out", default="", help="Optional path to save full JSON A/B evaluation report")
     p.add_argument(
         "--preview-chars",
@@ -133,7 +134,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_decoding_params(temp=args.temp, top_p=args.top_p, max_tokens=args.max_tokens)
         items = load_prompt_items(args.prompts, max_prompts=args.max_prompts)
-        loaded = load_direction_artifact(args.direction)
+        loaded = load_direction_artifact(
+            args.direction,
+            expected_model_ref=args.model,
+            expected_model_revision=args.model_revision,
+        )
     except (ValueError, ArtifactValidationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

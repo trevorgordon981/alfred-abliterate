@@ -212,12 +212,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 = deterministic greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling top-p in (0.0, 1.0]")
     p.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible sampling")
+    p.add_argument("--model-revision", default=None, help="Optional explicit model revision for provenance verification")
     p.add_argument("--out", default="", help="Optional path to write reproducible JSON inference record")
     args = p.parse_args(argv)
 
     try:
         validate_decoding_params(temp=args.temp, top_p=args.top_p, max_tokens=args.max_tokens)
-        loaded = load_direction_artifact(args.direction)
+        loaded = load_direction_artifact(
+            args.direction,
+            expected_model_ref=args.model,
+            expected_model_revision=args.model_revision,
+        )
     except (ValueError, ArtifactValidationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
