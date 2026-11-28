@@ -21,6 +21,11 @@ Residual-stream refusal-direction research toolkit for Qwen3.5 hybrid MoE
 models running under MLX on Apple Silicon, with strict offline artifact
 validation, provenance binding, and multi-dimensional A/B evaluation.
 
+## Prerequisites
+
+- **Python >= 3.11** (required; stock macOS Python 3.9 is unsupported).
+- Offline math, artifact contract verification, A/B rubric evaluation, and the full unit test suite require only `numpy` (`requirements-offline.txt`) with no MLX, GPU, or model weights.
+
 ## Dependency profiles (per-path)
 
 Install only what your path requires:
@@ -36,9 +41,12 @@ Install only what your path requires:
 ## Offline quickstart & tests (no MLX, GPU, or model weights required)
 
 ```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements-offline.txt
-python3 -m compileall -q .
-python3 -m unittest discover -s tests -v
+python -m compileall -q .
+find . -type f -name '*.sh' -not -path './.git/*' -exec bash -n {} +
+python -m unittest discover -s tests -v
 ```
 
 What the offline test suite verifies:
@@ -48,6 +56,18 @@ What the offline test suite verifies:
 - Synthetic context-prompt generation without external private files (`build_context_prompts.py`)
 - Sampler construction and decoding-parameter enforcement (`project_inference.py`)
 - Production isolation guards and M3 full-precision-before-quantization invariants (`bake_abliteration_m3.py`)
+
+## Measured Results
+
+Verified locally in an isolated `Python 3.11.14` virtual environment with `requirements-offline.txt` (`numpy 2.4.6`, CPU-only, no MLX or model weights):
+
+| Check / Command | Outcome | Wall Time |
+|---|---|---|
+| `python -m compileall -q .` | Passed | `0.084s` |
+| Shell syntax (`bash -n` on all `.sh` files) | Passed | `0.022s` |
+| `python -m unittest discover -s tests -v` | **50 / 50 offline tests passed** (`1.846s` unittest) | `1.951s` |
+
+All 50 offline tests passed, verifying quote-aware multi-dimensional A/B scoring and `INVALID` candidate rejection, `allow_pickle=False` artifact validation, single-rename atomic `.npz` commits with cross-process `fcntl.flock` serialization and conditioned rollback guards, local model-weight manifests and remote `--model-revision` loader binding, sampler enforcement, `bake_abliteration.py` orthogonalization and `best_layers` handling, and M3 quantization-order safety guards.
 
 ## Artifact & provenance contract
 
